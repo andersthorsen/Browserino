@@ -61,7 +61,7 @@ struct RuleItem: View {
             Spacer()
             
             
-            Text(bundle.infoDictionary!["CFBundleName"] as! String)
+            Text(BrowserUtil.displayName(for: bundle.bundleURL))
                 .font(
                     .system(size: 14)
                 )

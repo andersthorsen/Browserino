@@ -111,7 +111,7 @@ struct AppItem: View {
                 Spacer()
 
 
-                Text(bundle.infoDictionary!["CFBundleName"] as! String)
+                Text(BrowserUtil.displayName(for: bundle.bundleURL))
                     .font(
                         .system(size: 14)
                     )
@@ -121,7 +121,7 @@ struct AppItem: View {
                     .frame(width: 32)
 
                 ShortcutButton(
-                    browserId: bundle.bundleIdentifier!
+                    browserId: BrowserUtil.settingsKey(for: bundle.bundleURL)
                 )
 
                 Spacer()

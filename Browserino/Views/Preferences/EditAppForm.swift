@@ -52,7 +52,7 @@ struct EditAppForm: View {
                         }
                     }
                     
-                    Text("\(bundle.infoDictionary!["CFBundleName"] as! String)")
+                    Text(BrowserUtil.displayName(for: bundle.bundleURL))
                         .padding(.horizontal, 5)
                         .font(.callout)
                         .foregroundStyle(.secondary)

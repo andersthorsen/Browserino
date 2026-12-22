@@ -12,6 +12,22 @@ struct BrowsersTab: View {
     @AppStorage("hiddenBrowsers") private var hiddenBrowsers: [URL] = []
     @AppStorage("privateArgs") private var privateArgs: [String: String] = [:]
 
+    /// Bundle identifiers used by more than one listed browser, e.g. two
+    /// copies of Firefox. Those rows also show where each copy lives.
+    private var sharedIdentifiers: Set<String> {
+        var seen: Set<String> = []
+        var shared: Set<String> = []
+        for browser in browsers {
+            guard let identifier = Bundle(url: browser)?.bundleIdentifier else {
+                continue
+            }
+            if !seen.insert(identifier).inserted {
+                shared.insert(identifier)
+            }
+        }
+        return shared
+    }
+
     private func move(from source: IndexSet, to destination: Int) {
         browsers.move(fromOffsets: source, toOffset: destination)
     }
@@ -41,17 +57,27 @@ struct BrowsersTab: View {
                             Spacer()
                                 .frame(width: 8)
 
-                            Text(bundle.infoDictionary!["CFBundleName"] as! String)
-                                .font(
-                                    .system(size: 14)
-                                )
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(BrowserUtil.displayName(for: bundle.bundleURL))
+                                    .font(
+                                        .system(size: 14)
+                                    )
+
+                                if sharedIdentifiers.contains(bundle.bundleIdentifier ?? "") {
+                                    Text(bundle.bundleURL.deletingLastPathComponent().path)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                            }
 
                             Spacer()
                                 .frame(width: 32)
 
                             TextField(
                                 "Private argument",
-                                text: privateArg(for: bundle.bundleIdentifier!)
+                                text: privateArg(for: BrowserUtil.settingsKey(for: bundle.bundleURL))
                             )
                             .font(
                                 .system(size: 14).monospaced()
@@ -61,7 +87,7 @@ struct BrowsersTab: View {
                                 .frame(width: 32)
 
                             ShortcutButton(
-                                browserId: bundle.bundleIdentifier!
+                                browserId: BrowserUtil.settingsKey(for: bundle.bundleURL)
                             )
 
                             Spacer()
