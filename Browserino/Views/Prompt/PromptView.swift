@@ -159,42 +159,49 @@ struct PromptView: View {
         visibleBrowsers.filter { Bundle(url: $0) != nil }
     }
 
-    /// The browser whose containers or profiles are listed: the selected
-    /// browser, or the browser of the selected container or profile.
-    var expandedBrowser: URL? {
-        let first = appsAtTop && !appEntries.isEmpty
-            ? appEntries.first?.id
-            : listedBrowsers.first.map { PromptEntry.browser($0).id }
-        guard let id = selectedID ?? first else {
-            return nil
-        }
-
-        return listedBrowsers.first {
-            id == PromptEntry.browser($0).id
-                || id.hasPrefix(PromptEntry.variantPrefix(for: $0))
-        }
-    }
-
     var browserEntries: [PromptEntry] {
-        let expanded = expandedBrowser
-
-        return listedBrowsers.flatMap { browser -> [PromptEntry] in
-            var list: [PromptEntry] = [.browser(browser)]
-            if browser == expanded {
-                list += (variants[BrowserUtil.settingsKey(for: browser)] ?? [])
-                    .map { .variant(browser, $0) }
-            }
-            return list
-        }
+        listedBrowsers.map { .browser($0) }
     }
 
-    /// Every row, in the order shown.
+    /// Every row, in the order shown. Containers and profiles are chips
+    /// under their browser's row, not rows of their own.
     var entries: [PromptEntry] {
         appsAtTop ? appEntries + browserEntries : browserEntries + appEntries
     }
 
+    /// A browser's containers or profiles, shown as chips under its row.
+    func variantEntries(for browser: URL) -> [PromptEntry] {
+        (variants[BrowserUtil.settingsKey(for: browser)] ?? [])
+            .map { .variant(browser, $0) }
+    }
+
     var selectedEntry: PromptEntry? {
-        entries.first { $0.id == selectedID } ?? entries.first
+        if let selectedID {
+            if let entry = entries.first(where: { $0.id == selectedID }) {
+                return entry
+            }
+            for browser in listedBrowsers {
+                if let entry = variantEntries(for: browser).first(where: { $0.id == selectedID }) {
+                    return entry
+                }
+            }
+        }
+        return entries.first
+    }
+
+    /// The row holding the selection: the selection itself, or for a chip
+    /// the row of its browser.
+    var selectedRowIndex: Int {
+        guard let selected = selectedEntry else {
+            return 0
+        }
+        let rowID: String
+        if case .variant(let browser, _) = selected {
+            rowID = PromptEntry.browser(browser).id
+        } else {
+            rowID = selected.id
+        }
+        return entries.firstIndex { $0.id == rowID } ?? 0
     }
 
     /// The link an "always" rule would be made from: only when exactly one
@@ -214,14 +221,34 @@ struct PromptView: View {
         return host
     }
 
+    /// ↑↓: move between rows.
     func moveSelection(by offset: Int) -> PromptEntry? {
         let list = entries
         guard !list.isEmpty else {
             return nil
         }
 
-        let current = list.firstIndex { $0.id == selectedEntry?.id } ?? 0
-        let next = list[min(max(current + offset, 0), list.count - 1)]
+        let next = list[min(max(selectedRowIndex + offset, 0), list.count - 1)]
+        selectedID = next.id
+        return next
+    }
+
+    /// ←→: move between a browser and its container or profile chips.
+    func moveAcross(by offset: Int) -> PromptEntry? {
+        let browser: URL
+        switch selectedEntry {
+        case .browser(let url)?, .variant(let url, _)?:
+            browser = url
+        default:
+            return nil
+        }
+
+        let line = [PromptEntry.browser(browser)] + variantEntries(for: browser)
+        guard line.count > 1, let index = line.firstIndex(where: { $0.id == selectedEntry?.id }) else {
+            return nil
+        }
+
+        let next = line[min(max(index + offset, 0), line.count - 1)]
         selectedID = next.id
         return next
     }
@@ -347,36 +374,54 @@ struct PromptView: View {
     @ViewBuilder
     func rows(_ list: [PromptEntry]) -> some View {
         ForEach(list) { entry in
-            Group {
-                switch entry {
-                case .variant(_, let variant):
-                    PromptVariantItem(variant: variant) {
-                        open(entry, isIncognito: NSEvent.modifierFlags.contains(.shift))
-                    }
-                case .browser:
-                    PromptItem(
-                        app: entry.appURL,
-                        subtitle: subtitle(for: entry),
-                        shortcut: shortcuts[BrowserUtil.settingsKey(for: entry.appURL)]
-                    ) {
-                        open(entry, isIncognito: NSEvent.modifierFlags.contains(.shift))
-                    }
-                case .app:
-                    PromptItem(
-                        app: entry.appURL,
-                        subtitle: subtitle(for: entry),
-                        shortcut: shortcuts[BrowserUtil.settingsKey(for: entry.appURL)]
-                    ) {
+            VStack(alignment: .leading, spacing: 2) {
+                PromptItem(
+                    app: entry.appURL,
+                    subtitle: subtitle(for: entry),
+                    shortcut: shortcuts[BrowserUtil.settingsKey(for: entry.appURL)]
+                ) {
+                    if case .app = entry {
                         open(entry, isIncognito: false)
+                    } else {
+                        open(entry, isIncognito: NSEvent.modifierFlags.contains(.shift))
+                    }
+                }
+                .id(entry.id)
+                .buttonStyle(
+                    SelectButtonStyle(
+                        selected: entry.id == selectedEntry?.id
+                    )
+                )
+
+                if case .browser(let browser) = entry {
+                    chips(for: browser)
+                }
+            }
+        }
+    }
+
+    /// A browser's containers or profiles as one wrapping line of chips.
+    @ViewBuilder
+    func chips(for browser: URL) -> some View {
+        let chips = variantEntries(for: browser)
+
+        if !chips.isEmpty {
+            FlowLayout(spacing: 6) {
+                ForEach(chips) { chip in
+                    if case .variant(_, let variant) = chip {
+                        PromptVariantChip(
+                            variant: variant,
+                            selected: chip.id == selectedEntry?.id
+                        ) {
+                            open(chip, isIncognito: NSEvent.modifierFlags.contains(.shift))
+                        }
+                        .id(chip.id)
                     }
                 }
             }
-            .id(entry.id)
-            .buttonStyle(
-                SelectButtonStyle(
-                    selected: entry.id == selectedEntry?.id
-                )
-            )
+            .padding(.leading, 52)
+            .padding(.trailing, 10)
+            .padding(.bottom, 4)
         }
     }
 
@@ -531,6 +576,9 @@ struct PromptView: View {
                 Text(queue.items.count > 1 ? "↵ open checked" : "↵ open")
                 Text("⇧↵ private")
                 Text("↑↓ move")
+                if !variants.isEmpty {
+                    Text("←→ containers")
+                }
                 Text(queue.items.count > 1 ? "esc skip shown" : "esc cancel")
                 if queue.items.count > 1 {
                     Text("⌘. cancel all")
@@ -572,9 +620,16 @@ struct PromptView: View {
                 .focusEffectDisabledCompat()
                 .focused($focused)
                 .onMoveCommand { command in
-                    let offset = command == .up ? -1 : command == .down ? 1 : 0
-                    if offset != 0, let entry = moveSelection(by: offset) {
-                        scrollViewProxy.scrollTo(entry.id, anchor: .center)
+                    let moved: PromptEntry?
+                    switch command {
+                    case .up: moved = moveSelection(by: -1)
+                    case .down: moved = moveSelection(by: 1)
+                    case .left: moved = moveAcross(by: -1)
+                    case .right: moved = moveAcross(by: 1)
+                    default: moved = nil
+                    }
+                    if let moved {
+                        scrollViewProxy.scrollTo(moved.id, anchor: .center)
                     }
                 }
                 .background {
