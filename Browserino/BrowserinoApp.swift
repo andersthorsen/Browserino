@@ -7,6 +7,7 @@
 
 import SwiftUI
 import Foundation
+import Combine
 
 class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var selectorWindow: BrowserinoWindow?
@@ -17,9 +18,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     
     var statusMenu: NSMenu!
     var statusBarItem: NSStatusItem!
+    var waitingLinksItem: NSMenuItem?
+
+    /// Links waiting in the picker. Kept when the picker closes because
+    /// another app came forward; the menu bar shows how many.
+    let linkQueue = LinkQueue()
+    private var queueObserver: AnyCancellable?
     
     func applicationDidFinishLaunching(_ aNotification: Notification) {
         setupStatusBar()
+
+        queueObserver = linkQueue.$items
+            .receive(on: RunLoop.main)
+            .sink { [weak self] items in
+                self?.updateQueueIndicator(count: items.count)
+            }
         
         UserDefaults.standard.addObserver(self, forKeyPath: "showInMenuBar", options: [.new], context: nil)
         
@@ -42,19 +55,26 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 
                 let preferences = NSMenuItem(title: "Preferences...", action: #selector(openPreferences), keyEquivalent: "")
                 let quit = NSMenuItem(title: "Quit", action: #selector(quitApp), keyEquivalent: "")
-                
+                let waiting = NSMenuItem(title: "No waiting links", action: #selector(showPicker), keyEquivalent: "")
+                waitingLinksItem = waiting
+
                 statusMenu = NSMenu()
-                
+                statusMenu!.autoenablesItems = false
+
+                statusMenu!.addItem(waiting)
+                statusMenu!.addItem(.separator())
                 statusMenu!.addItem(preferences)
                 statusMenu!.addItem(.separator())
                 statusMenu!.addItem(quit)
                 
                 statusBarItem!.menu = statusMenu!
+                updateQueueIndicator(count: linkQueue.items.count)
             }
         } else {
             if statusBarItem != nil {
                 NSStatusBar.system.removeStatusItem(statusBarItem!)
                 statusBarItem = nil
+                waitingLinksItem = nil
             }
         }
     }
@@ -153,9 +173,55 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
         
+        linkQueue.add(processedUrls, source: senderAppName())
+        showPicker()
+    }
+
+    /// The app that sent the link being handled, from the Apple event.
+    func senderAppName() -> String? {
+        guard let event = NSAppleEventManager.shared().currentAppleEvent,
+              let sender = event.attributeDescriptor(forKeyword: AEKeyword(keySenderPIDAttr))
+        else {
+            return nil
+        }
+
+        let pid = pid_t(sender.int32Value)
+        guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier else {
+            return nil
+        }
+        return NSRunningApplication(processIdentifier: pid)?.localizedName
+    }
+
+    /// Show the number of waiting links next to the menu bar icon, and a
+    /// menu item that brings the picker back.
+    func updateQueueIndicator(count: Int) {
+        if let button = statusBarItem?.button {
+            button.imagePosition = .imageLeading
+            button.title = count > 0 ? " \(count)" : ""
+        }
+        waitingLinksItem?.title = count == 0
+            ? "No waiting links"
+            : count == 1 ? "Show 1 waiting link" : "Show \(count) waiting links"
+        waitingLinksItem?.isEnabled = count > 0
+    }
+
+    /// Show the picker for the queued links. If it is already open, the new
+    /// link has joined its queue, so just bring it forward.
+    @objc func showPicker() {
+        guard !linkQueue.items.isEmpty else {
+            return
+        }
+
         if selectorWindow == nil {
             selectorWindow = BrowserinoWindow()
         }
+
+        if selectorWindow!.isVisible && selectorWindow!.contentView != nil {
+            NSApplication.shared.activate(ignoringOtherApps: true)
+            selectorWindow!.makeKeyAndOrderFront(nil)
+            return
+        }
+
         
         let screen = getScreenWithMouse()!.visibleFrame
         
@@ -179,7 +245,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         
         selectorWindow!.contentView = NSHostingView(
             rootView: PromptView(
-                urls: processedUrls
+                queue: linkQueue,
+                dismiss: { [weak self] in
+                    self?.selectorWindow?.contentView = nil
+                    self?.selectorWindow?.close()
+                }
             )
         )
         

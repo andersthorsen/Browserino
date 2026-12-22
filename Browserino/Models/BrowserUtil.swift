@@ -64,12 +64,13 @@ class BrowserUtil {
         return filteredUrlsForApplications
     }
     
-    static func openURL(_ urls: [URL], app: URL, isIncognito: Bool) {
+    static func openURL(_ urls: [URL], app: URL, isIncognito: Bool, activates: Bool = true) {
         guard let bundle = Bundle(url: app) else {
             return
         }
         
         let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = activates
         
         if isIncognito, let privateArg = privateArgs[bundle.bundleIdentifier!] {
             configuration.createsNewApplicationInstance = true
