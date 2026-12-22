@@ -127,7 +127,7 @@ struct PromptVariantChip: View {
         case "red": return .red
         case "pink": return .pink
         case "purple": return .purple
-        case "toolbar": return .gray
+        case "toolbar", "gray", "grey": return .gray
         default: return nil
         }
     }

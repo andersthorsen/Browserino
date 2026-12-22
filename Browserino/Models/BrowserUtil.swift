@@ -527,11 +527,13 @@ extension BrowserUtil {
     }
 
     /// The containers in a containers.json. Built-in containers have no
-    /// stored name, only a label ID: "userContextPersonal.label" in older
-    /// files (key l10nID), "user-context-personal" in newer ones (key
-    /// l10nId). Hidden ones (public: false) are Firefox's own.
+    /// stored name: older files give a label ID ("userContextPersonal.label"
+    /// under l10nID, or "user-context-personal" under l10nId), and newer
+    /// ones (version 9) give only their number, 1–4. Hidden ones
+    /// (public: false) are Firefox's own.
     static func firefoxContainers(fromJSON data: Data) -> [BrowserVariant] {
         struct Identity: Decodable {
+            var userContextId: UInt32?
             var name: String?
             var l10nID: String?
             var l10nId: String?
@@ -553,6 +555,7 @@ extension BrowserUtil {
             let stored = identity.name?.trimmingCharacters(in: .whitespaces)
             let name = (stored?.isEmpty == false ? stored : nil)
                 ?? (identity.l10nId ?? identity.l10nID).flatMap { builtInContainerName(fromLabelID: $0) }
+                ?? identity.userContextId.flatMap { builtInContainerNames[$0] }
             guard let name, !name.isEmpty else {
                 return nil
             }
@@ -564,6 +567,14 @@ extension BrowserUtil {
             )
         }
     }
+
+    /// Firefox's built-in containers by number.
+    static let builtInContainerNames: [UInt32: String] = [
+        1: "Personal",
+        2: "Work",
+        3: "Banking",
+        4: "Shopping",
+    ]
 
     /// "user-context-personal" or "userContextPersonal.label" → "Personal".
     static func builtInContainerName(fromLabelID id: String) -> String? {
