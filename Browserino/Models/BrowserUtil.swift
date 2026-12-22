@@ -520,9 +520,21 @@ extension BrowserUtil {
     /// The containers in a Firefox profile's containers.json. Built-in
     /// containers have no name in the file, only a localisation id.
     static func firefoxContainers(in profile: FirefoxProfile) -> [BrowserVariant] {
+        guard let data = try? Data(contentsOf: profile.url.appendingPathComponent("containers.json")) else {
+            return []
+        }
+        return firefoxContainers(fromJSON: data)
+    }
+
+    /// The containers in a containers.json. Built-in containers have no
+    /// stored name, only a label ID: "userContextPersonal.label" in older
+    /// files (key l10nID), "user-context-personal" in newer ones (key
+    /// l10nId). Hidden ones (public: false) are Firefox's own.
+    static func firefoxContainers(fromJSON data: Data) -> [BrowserVariant] {
         struct Identity: Decodable {
             var name: String?
             var l10nID: String?
+            var l10nId: String?
             var color: String?
             var `public`: Bool?
         }
@@ -530,24 +542,18 @@ extension BrowserUtil {
             var identities: [Identity]
         }
 
-        let builtInNames = [
-            "userContextPersonal.label": "Personal",
-            "userContextWork.label": "Work",
-            "userContextBanking.label": "Banking",
-            "userContextShopping.label": "Shopping",
-        ]
-
-        guard let data = try? Data(contentsOf: profile.url.appendingPathComponent("containers.json")),
-              let containers = try? JSONDecoder().decode(Containers.self, from: data)
-        else {
+        guard let containers = try? JSONDecoder().decode(Containers.self, from: data) else {
             return []
         }
 
         return containers.identities.compactMap { identity in
-            guard identity.public ?? true,
-                  let name = identity.name ?? identity.l10nID.flatMap({ builtInNames[$0] }),
-                  !name.isEmpty
-            else {
+            guard identity.public ?? true else {
+                return nil
+            }
+            let stored = identity.name?.trimmingCharacters(in: .whitespaces)
+            let name = (stored?.isEmpty == false ? stored : nil)
+                ?? (identity.l10nId ?? identity.l10nID).flatMap { builtInContainerName(fromLabelID: $0) }
+            guard let name, !name.isEmpty else {
                 return nil
             }
             return BrowserVariant(
@@ -557,6 +563,25 @@ extension BrowserUtil {
                 color: identity.color
             )
         }
+    }
+
+    /// "user-context-personal" or "userContextPersonal.label" → "Personal".
+    static func builtInContainerName(fromLabelID id: String) -> String? {
+        var key = id
+        for prefix in ["user-context-", "userContext"] where key.hasPrefix(prefix) {
+            key.removeFirst(prefix.count)
+        }
+        if key.hasSuffix(".label") {
+            key.removeLast(".label".count)
+        }
+        let words = key
+            .replacingOccurrences(of: "-", with: " ")
+            .replacingOccurrences(of: "([a-z])([A-Z])", with: "$1 $2", options: .regularExpression)
+            .split(separator: " ")
+        guard !words.isEmpty else {
+            return nil
+        }
+        return words.map { $0.prefix(1).uppercased() + $0.dropFirst().lowercased() }.joined(separator: " ")
     }
 
     static func chromiumSupportFolder(for app: URL) -> String? {
