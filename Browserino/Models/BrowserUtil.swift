@@ -165,13 +165,15 @@ class BrowserUtil {
         _ urls: [URL],
         app: URL,
         isIncognito: Bool,
-        variant: BrowserVariant? = nil
+        variant: BrowserVariant? = nil,
+        activates: Bool = true
     ) {
         guard Bundle(url: app) != nil else {
             return
         }
 
         let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = activates
         var arguments: [String] = []
 
         if isIncognito, let privateArg = privateArgs[settingsKey(for: app)] {

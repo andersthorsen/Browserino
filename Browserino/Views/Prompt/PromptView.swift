@@ -40,6 +40,72 @@ enum PromptEntry: Identifiable, Equatable {
     }
 }
 
+/// Links waiting for a choice. Links that arrive while the picker is open
+/// join the queue instead of replacing the one shown. Checked links are
+/// opened together by the next choice.
+final class LinkQueue: ObservableObject {
+    struct Item: Identifiable, Equatable {
+        let id = UUID()
+        /// One open request; usually one link, several when several links
+        /// were opened at once.
+        let urls: [URL]
+        /// The app the link came from, when macOS says.
+        let source: String?
+        var checked: Bool
+    }
+
+    @Published private(set) var items: [Item] = []
+
+    /// The link shown in the header: the oldest.
+    var current: Item? { items.first }
+
+    var checkedItems: [Item] { items.filter(\.checked) }
+
+    func add(_ urls: [URL], source: String?) {
+        // The first link starts checked, so ↵ opens it as before.
+        items.append(Item(urls: urls, source: source, checked: items.isEmpty))
+    }
+
+    func toggle(_ id: Item.ID) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else {
+            return
+        }
+        items[index].checked.toggle()
+    }
+
+    func checkAll() {
+        for index in items.indices {
+            items[index].checked = true
+        }
+    }
+
+    func remove(_ removed: [Item]) {
+        let ids = Set(removed.map(\.id))
+        items.removeAll { ids.contains($0.id) }
+        ensureCurrentChecked()
+    }
+
+    func skipCurrent() {
+        guard !items.isEmpty else {
+            return
+        }
+        items.removeFirst()
+        ensureCurrentChecked()
+    }
+
+    func removeAll() {
+        items.removeAll()
+    }
+
+    /// After links are opened or skipped, the next one shown starts checked,
+    /// unless some are still checked from before.
+    private func ensureCurrentChecked() {
+        if !items.isEmpty && !items.contains(where: \.checked) {
+            items[0].checked = true
+        }
+    }
+}
+
 struct PromptView: View {
     @AppStorage("browsers") private var browsers: [URL] = []
     @AppStorage("hiddenBrowsers") private var hiddenBrowsers: [URL] = []
@@ -51,13 +117,20 @@ struct PromptView: View {
     @AppStorage("copy_alternativeShortcut") private var alternativeShortcut: Bool = false
     @AppStorage("apps_atTop") private var appsAtTop: Bool = true
 
-    let urls: [URL]
+    @ObservedObject var queue: LinkQueue
+    /// Closes the picker.
+    var dismiss: () -> Void
 
     @State private var opacityAnimation = 0.0
     @State private var selectedID: String?
     @State private var alwaysUseChoice = false
     @State private var variants: [String: [BrowserVariant]] = [:]
     @FocusState private var focused: Bool
+
+    /// The links of the request shown in the header.
+    var urls: [URL] {
+        queue.current?.urls ?? []
+    }
 
     var appsForUrls: [App] {
         var seen: Set<App> = []
@@ -124,9 +197,18 @@ struct PromptView: View {
         entries.first { $0.id == selectedID } ?? entries.first
     }
 
-    /// The host an "always" rule would cover. Only offered for a single link.
+    /// The link an "always" rule would be made from: only when exactly one
+    /// link is checked, so a rule is never saved for sites by surprise.
+    var ruleURL: URL? {
+        let checked = queue.checkedItems
+        guard checked.count == 1, checked[0].urls.count == 1 else {
+            return nil
+        }
+        return checked[0].urls[0]
+    }
+
     var ruleHost: String? {
-        guard urls.count == 1, let host = urls.first?.host(), !host.isEmpty else {
+        guard let host = ruleURL?.host(), !host.isEmpty else {
             return nil
         }
         return host
@@ -155,22 +237,33 @@ struct PromptView: View {
         }
     }
 
+    /// Open every checked link in a browser, container or profile.
     func open(_ browser: URL, variant: BrowserVariant?, isIncognito: Bool) {
+        let checked = queue.checkedItems
+        guard !checked.isEmpty else {
+            return
+        }
+
         // A rule can't say "private window", so private opens are not saved.
         if alwaysUseChoice && !isIncognito {
             saveRule(app: browser, variant: variant)
         }
+
+        let othersWaiting = queue.items.count > checked.count
         BrowserUtil.openURL(
-            urls,
+            checked.flatMap(\.urls),
             app: browser,
             isIncognito: isIncognito,
-            variant: variant
+            variant: variant,
+            // Stay in front while other links are still waiting.
+            activates: !othersWaiting
         )
+        finish(removing: checked)
     }
 
     /// Remember the choice as a rule, so links to this host skip the picker.
     func saveRule(app: URL, variant: BrowserVariant?) {
-        guard urls.count == 1, let url = urls.first, let regex = Rule.hostPattern(for: url) else {
+        guard let url = ruleURL, let regex = Rule.hostPattern(for: url) else {
             return
         }
 
@@ -178,12 +271,17 @@ struct PromptView: View {
         rules.append(Rule(regex: regex, app: app, variant: variant))
     }
 
+    /// Apps handle one site, so they open the link shown, not the checked set.
     func openUrlsInApp(app: App) {
+        guard let current = queue.current else {
+            return
+        }
+
         let urls =
             if app.schemeOverride.isEmpty {
-                urls
+                current.urls
             } else {
-                urls.map {
+                current.urls.map {
                     let url = NSURLComponents.init(
                         url: $0,
                         resolvingAgainstBaseURL: true
@@ -197,8 +295,32 @@ struct PromptView: View {
         BrowserUtil.openURL(
             urls,
             app: app.app,
-            isIncognito: false
+            isIncognito: false,
+            activates: queue.items.count == 1
         )
+        finish(removing: [current])
+    }
+
+    /// Drop opened links from the queue; close when nothing is left.
+    func finish(removing items: [LinkQueue.Item]) {
+        alwaysUseChoice = false
+        queue.remove(items)
+        if queue.items.isEmpty {
+            dismiss()
+        }
+    }
+
+    func skipCurrent() {
+        alwaysUseChoice = false
+        queue.skipCurrent()
+        if queue.items.isEmpty {
+            dismiss()
+        }
+    }
+
+    func cancelAll() {
+        queue.removeAll()
+        dismiss()
     }
 
     func subtitle(for entry: PromptEntry) -> String? {
@@ -218,7 +340,7 @@ struct PromptView: View {
         pasteboard.setString(urls.first?.absoluteString ?? "", forType: .string)
 
         if closeAfterCopy {
-            NSApplication.shared.keyWindow?.close()
+            dismiss()
         }
     }
 
@@ -261,9 +383,21 @@ struct PromptView: View {
     var header: some View {
         HStack(alignment: .top, spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(urls.first?.host() ?? "Link")
-                    .font(.system(size: 15, weight: .semibold))
-                    .lineLimit(1)
+                HStack(spacing: 8) {
+                    Text(urls.first?.host() ?? "Link")
+                        .font(.system(size: 15, weight: .semibold))
+                        .lineLimit(1)
+
+                    if queue.items.count > 1 {
+                        Text("1 of \(queue.items.count) queued")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.accentColor.opacity(0.15))
+                            .cornerRadius(9)
+                    }
+                }
 
                 Text(urls.count > 1 ? "\(urls.count) links" : urls.first?.absoluteString ?? "")
                     .font(.system(size: 11))
@@ -292,12 +426,97 @@ struct PromptView: View {
         .padding(.horizontal, 6)
     }
 
+    /// The queued links, each with a checkbox. Shown when more than one is
+    /// waiting.
+    var queueList: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text("LINKS \u{00B7} \(queue.checkedItems.count) OF \(queue.items.count) CHECKED")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+
+                Spacer()
+
+                Button("Check all") {
+                    queue.checkAll()
+                }
+                .buttonStyle(.borderless)
+                .font(.system(size: 11))
+                .keyboardShortcut("a", modifiers: [.command])
+                .disabled(queue.checkedItems.count == queue.items.count)
+            }
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 1) {
+                    ForEach(queue.items) { item in
+                        Toggle(
+                            isOn: Binding(
+                                get: { item.checked },
+                                set: { _ in queue.toggle(item.id) }
+                            )
+                        ) {
+                            HStack(spacing: 6) {
+                                Text(item.urls.first?.host() ?? "Link")
+                                    .fontWeight(.semibold)
+
+                                Text(queueDetail(for: item))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+
+                                Spacer(minLength: 4)
+
+                                if item.id == queue.current?.id {
+                                    Text("SHOWN")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                            }
+                        }
+                        .toggleStyle(.checkbox)
+                        .focusable(false)
+                        .font(.system(size: 12))
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+            .frame(maxHeight: 110)
+        }
+        .padding(8)
+        .background(Color.secondary.opacity(0.1))
+        .cornerRadius(8)
+    }
+
+    func queueDetail(for item: LinkQueue.Item) -> String {
+        let path = item.urls.first.map { url -> String in
+            let path = url.path(percentEncoded: false)
+            let query = url.query(percentEncoded: false).map { "?" + $0 } ?? ""
+            return (path.isEmpty ? "/" : path) + query
+        } ?? ""
+        let extra = item.urls.count > 1 ? " +\(item.urls.count - 1) more" : ""
+        return [path + extra, item.source.map { "from \($0)" }]
+            .compactMap { $0 }
+            .joined(separator: " \u{00B7} ")
+    }
+
+    var actionLine: String {
+        let count = queue.checkedItems.flatMap(\.urls).count
+        return count == 0 ? "Check a link to open it" : count == 1 ? "Opens 1 link" : "Opens \(count) links"
+    }
+
     var footer: some View {
         VStack(alignment: .leading, spacing: 6) {
+            if queue.items.count > 1 {
+                Text(actionLine)
+                    .font(.system(size: 12, weight: .semibold))
+            }
+
             Toggle(isOn: $alwaysUseChoice) {
                 Text(
                     ruleHost.map { "Always use this choice for \($0)" }
-                        ?? "Always use this choice for this site"
+                        ?? (queue.checkedItems.count > 1
+                            ? "Always use this choice (check one link)"
+                            : "Always use this choice for this site")
                 )
                 .lineLimit(1)
                 .truncationMode(.middle)
@@ -306,13 +525,16 @@ struct PromptView: View {
             .font(.system(size: 12))
             .focusable(false)
             .disabled(ruleHost == nil)
-            .toolTip("Adds a rule in Preferences › Rules. Not saved for private windows or apps.")
+            .toolTip("Adds a rule in Preferences › Rules. Only for one checked link; not saved for private windows or apps.")
 
             HStack(spacing: 12) {
-                Text("↵ open")
+                Text(queue.items.count > 1 ? "↵ open checked" : "↵ open")
                 Text("⇧↵ private")
                 Text("↑↓ move")
-                Text("esc cancel")
+                Text(queue.items.count > 1 ? "esc skip shown" : "esc cancel")
+                if queue.items.count > 1 {
+                    Text("⌘. cancel all")
+                }
             }
             .font(.system(size: 11))
             .foregroundStyle(.secondary)
@@ -324,6 +546,10 @@ struct PromptView: View {
     var body: some View {
         VStack(spacing: 8) {
             header
+
+            if queue.items.count > 1 {
+                queueList
+            }
 
             Divider()
 
@@ -368,11 +594,13 @@ struct PromptView: View {
                     .opacity(0)
                     .keyboardShortcut(.return, modifiers: [.shift])
 
-                    Button(action: {
-                        NSApplication.shared.keyWindow?.close()
-                    }) {}
-                    .opacity(0)
-                    .keyboardShortcut(.cancelAction)
+                    Button(action: skipCurrent) {}
+                        .opacity(0)
+                        .keyboardShortcut(.cancelAction)
+
+                    Button(action: cancelAll) {}
+                        .opacity(0)
+                        .keyboardShortcut(".", modifiers: [.command])
                 }
                 .onAppear {
                     variants = BrowserUtil.loadVariants(for: visibleBrowsers)
@@ -400,5 +628,5 @@ struct PromptView: View {
 }
 
 #Preview {
-    PromptView(urls: [])
+    PromptView(queue: LinkQueue(), dismiss: {})
 }
