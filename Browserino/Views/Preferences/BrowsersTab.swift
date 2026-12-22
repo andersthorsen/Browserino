@@ -233,7 +233,7 @@ struct FirefoxContainerSettings: View {
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
         panel.prompt = "Use Profile"
-        panel.message = "Choose the profile folder of \(BrowserUtil.displayName(for: browser)). about:profiles in that Firefox shows it as its root directory."
+        panel.message = "Choose the profile folder of \(BrowserUtil.displayName(for: browser)). about:support in that Firefox shows it as Profile Folder."
         panel.directoryURL = imported.map { URL(fileURLWithPath: $0.path).deletingLastPathComponent() }
             ?? BrowserUtil.applicationSupport.appendingPathComponent("Firefox/Profiles", isDirectory: true)
 
@@ -262,6 +262,16 @@ struct FirefoxContainerSettings: View {
 
             if !canReadLive {
                 Button(imported == nil ? "Choose profile…" : "Re-import…", action: chooseProfile)
+
+                ProfileHelpButton(
+                    title: "Finding the profile of \(BrowserUtil.displayName(for: browser))",
+                    steps: [
+                        "In \(BrowserUtil.displayName(for: browser)), open about:support.",
+                        "Next to Profile Folder, click Open Folder.",
+                        "Click Choose profile\u{2026}, then drag that folder into the dialog, or press ⌘⇧G and paste its path.",
+                    ],
+                    copyText: "about:support"
+                )
 
                 Text(
                     importFailed
@@ -296,6 +306,55 @@ struct FirefoxContainerSettings: View {
     }
 }
 
+/// An ⓘ button whose popover says how to find a browser's profile folder,
+/// with a button that copies the page to open (about:support, …).
+struct ProfileHelpButton: View {
+    let title: String
+    let steps: [String]
+    let copyText: String
+
+    @State private var isPresented = false
+    @State private var copied = false
+
+    var body: some View {
+        Button {
+            isPresented.toggle()
+        } label: {
+            Image(systemName: "info.circle")
+        }
+        .buttonStyle(.borderless)
+        .toolTip("How to find the right folder")
+        .accessibilityLabel("How to find the right folder")
+        .popover(isPresented: $isPresented, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(title)
+                    .font(.headline)
+
+                ForEach(Array(steps.enumerated()), id: \.offset) { index, step in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("\(index + 1).")
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                        Text(step)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                Button(copied ? "Copied" : "Copy \u{201C}\(copyText)\u{201D}") {
+                    let pasteboard = NSPasteboard.general
+                    pasteboard.declareTypes([.string], owner: nil)
+                    pasteboard.setString(copyText, forType: .string)
+                    copied = true
+                }
+            }
+            .font(.system(size: 13))
+            .padding(16)
+            .frame(width: 340, alignment: .leading)
+            .onDisappear { copied = false }
+        }
+    }
+}
+
 /// Lets a Chromium-based browser's profiles be read from a folder the user
 /// picks, when macOS blocks reading them directly.
 struct ChromiumProfileSettings: View {
@@ -307,6 +366,14 @@ struct ChromiumProfileSettings: View {
 
     private var imported: [BrowserVariant]? {
         importedProfiles[BrowserUtil.settingsKey(for: browser)]
+    }
+
+    /// The page that shows the profile path: edge://version in Edge,
+    /// chrome://version in other Chromium browsers.
+    private var versionPage: String {
+        Bundle(url: browser)?.bundleIdentifier?.hasPrefix("com.microsoft.edge") == true
+            ? "edge://version"
+            : "chrome://version"
     }
 
     private var status: String {
@@ -343,6 +410,16 @@ struct ChromiumProfileSettings: View {
             Button(
                 imported == nil ? "Choose \(BrowserUtil.displayName(for: browser)) folder\u{2026}" : "Re-import\u{2026}",
                 action: chooseFolder
+            )
+
+            ProfileHelpButton(
+                title: "Finding the folder of \(BrowserUtil.displayName(for: browser))",
+                steps: [
+                    "In \(BrowserUtil.displayName(for: browser)), open \(versionPage).",
+                    "Profile Path ends in one profile, like \u{2026}/Default. Choose the folder above it, which holds \u{201C}Local State\u{201D}.",
+                    "In the dialog, press ⌘⇧G and paste that folder\u{2019}s path.",
+                ],
+                copyText: versionPage
             )
 
             Text(status)
