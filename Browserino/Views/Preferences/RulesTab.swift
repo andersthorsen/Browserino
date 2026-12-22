@@ -61,7 +61,11 @@ struct RuleItem: View {
             Spacer()
             
             
-            Text(BrowserUtil.displayName(for: bundle.bundleURL))
+            Text(
+                [BrowserUtil.displayName(for: bundle.bundleURL), rule.variant?.name]
+                    .compactMap { $0 }
+                    .joined(separator: " · ")
+            )
                 .font(
                     .system(size: 14)
                 )

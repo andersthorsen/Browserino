@@ -8,10 +8,12 @@
 import AppKit
 import SwiftUI
 
-/// One row of the picker: an app that handles the link's host, or a browser.
+/// One row of the picker: an app that handles the link's host, a browser,
+/// or one of a browser's containers or profiles.
 enum PromptEntry: Identifiable, Equatable {
     case app(App)
     case browser(URL)
+    case variant(URL, BrowserVariant)
 
     var id: String {
         switch self {
@@ -19,14 +21,20 @@ enum PromptEntry: Identifiable, Equatable {
             return "app:\(app.host):\(app.app.path)"
         case .browser(let browser):
             return "browser:\(browser.path)"
+        case .variant(let browser, let variant):
+            return Self.variantPrefix(for: browser) + variant.id
         }
+    }
+
+    static func variantPrefix(for browser: URL) -> String {
+        "variant:\(browser.path)\u{1F}"
     }
 
     var appURL: URL {
         switch self {
         case .app(let app):
             return app.app
-        case .browser(let browser):
+        case .browser(let browser), .variant(let browser, _):
             return browser
         }
     }
@@ -48,6 +56,7 @@ struct PromptView: View {
     @State private var opacityAnimation = 0.0
     @State private var selectedID: String?
     @State private var alwaysUseChoice = false
+    @State private var variants: [String: [BrowserVariant]] = [:]
     @FocusState private var focused: Bool
 
     var appsForUrls: [App] {
@@ -73,10 +82,37 @@ struct PromptView: View {
             .map { .app($0) }
     }
 
+    var listedBrowsers: [URL] {
+        visibleBrowsers.filter { Bundle(url: $0) != nil }
+    }
+
+    /// The browser whose containers or profiles are listed: the selected
+    /// browser, or the browser of the selected container or profile.
+    var expandedBrowser: URL? {
+        let first = appsAtTop && !appEntries.isEmpty
+            ? appEntries.first?.id
+            : listedBrowsers.first.map { PromptEntry.browser($0).id }
+        guard let id = selectedID ?? first else {
+            return nil
+        }
+
+        return listedBrowsers.first {
+            id == PromptEntry.browser($0).id
+                || id.hasPrefix(PromptEntry.variantPrefix(for: $0))
+        }
+    }
+
     var browserEntries: [PromptEntry] {
-        visibleBrowsers
-            .filter { Bundle(url: $0) != nil }
-            .map { .browser($0) }
+        let expanded = expandedBrowser
+
+        return listedBrowsers.flatMap { browser -> [PromptEntry] in
+            var list: [PromptEntry] = [.browser(browser)]
+            if browser == expanded {
+                list += (variants[BrowserUtil.settingsKey(for: browser)] ?? [])
+                    .map { .variant(browser, $0) }
+            }
+            return list
+        }
     }
 
     /// Every row, in the order shown.
@@ -113,26 +149,33 @@ struct PromptView: View {
         case .app(let app):
             openUrlsInApp(app: app)
         case .browser(let browser):
-            // A rule can't say "private window", so private opens are not saved.
-            if alwaysUseChoice && !isIncognito {
-                saveRule(app: browser)
-            }
-            BrowserUtil.openURL(
-                urls,
-                app: browser,
-                isIncognito: isIncognito
-            )
+            open(browser, variant: nil, isIncognito: isIncognito)
+        case .variant(let browser, let variant):
+            open(browser, variant: variant, isIncognito: isIncognito)
         }
     }
 
+    func open(_ browser: URL, variant: BrowserVariant?, isIncognito: Bool) {
+        // A rule can't say "private window", so private opens are not saved.
+        if alwaysUseChoice && !isIncognito {
+            saveRule(app: browser, variant: variant)
+        }
+        BrowserUtil.openURL(
+            urls,
+            app: browser,
+            isIncognito: isIncognito,
+            variant: variant
+        )
+    }
+
     /// Remember the choice as a rule, so links to this host skip the picker.
-    func saveRule(app: URL) {
+    func saveRule(app: URL, variant: BrowserVariant?) {
         guard urls.count == 1, let url = urls.first, let regex = Rule.hostPattern(for: url) else {
             return
         }
 
         rules.removeAll { $0.regex == regex }
-        rules.append(Rule(regex: regex, app: app))
+        rules.append(Rule(regex: regex, app: app, variant: variant))
     }
 
     func openUrlsInApp(app: App) {
@@ -164,6 +207,8 @@ struct PromptView: View {
             return "Handles \(app.host)"
         case .browser(let browser):
             return BrowserUtil.versionDescription(for: browser)
+        case .variant:
+            return nil
         }
     }
 
@@ -180,15 +225,28 @@ struct PromptView: View {
     @ViewBuilder
     func rows(_ list: [PromptEntry]) -> some View {
         ForEach(list) { entry in
-            PromptItem(
-                app: entry.appURL,
-                subtitle: subtitle(for: entry),
-                shortcut: shortcuts[BrowserUtil.settingsKey(for: entry.appURL)]
-            ) {
-                if case .browser = entry {
-                    open(entry, isIncognito: NSEvent.modifierFlags.contains(.shift))
-                } else {
-                    open(entry, isIncognito: false)
+            Group {
+                switch entry {
+                case .variant(_, let variant):
+                    PromptVariantItem(variant: variant) {
+                        open(entry, isIncognito: NSEvent.modifierFlags.contains(.shift))
+                    }
+                case .browser:
+                    PromptItem(
+                        app: entry.appURL,
+                        subtitle: subtitle(for: entry),
+                        shortcut: shortcuts[BrowserUtil.settingsKey(for: entry.appURL)]
+                    ) {
+                        open(entry, isIncognito: NSEvent.modifierFlags.contains(.shift))
+                    }
+                case .app:
+                    PromptItem(
+                        app: entry.appURL,
+                        subtitle: subtitle(for: entry),
+                        shortcut: shortcuts[BrowserUtil.settingsKey(for: entry.appURL)]
+                    ) {
+                        open(entry, isIncognito: false)
+                    }
                 }
             }
             .id(entry.id)
@@ -317,6 +375,7 @@ struct PromptView: View {
                     .keyboardShortcut(.cancelAction)
                 }
                 .onAppear {
+                    variants = BrowserUtil.loadVariants(for: visibleBrowsers)
                     focused.toggle()
                     withAnimation(.interactiveSpring(duration: 0.3)) {
                         opacityAnimation = 1

@@ -5,6 +5,7 @@
 //
 
 import AppKit
+import CryptoKit
 import Foundation
 import SwiftUI
 
@@ -15,6 +16,13 @@ class BrowserUtil {
     @AppStorage("browsers") private static var browsers: [URL] = []
     @AppStorage("apps") private static var apps: [App] = []
     @AppStorage("settingsKeyedByPath") private static var settingsKeyedByPath = false
+    /// Per copy of Firefox: the profile whose containers are listed (its
+    /// path) and the container add-on's signing key, by `settingsKey(for:)`.
+    @AppStorage("firefoxProfiles") static var firefoxProfileChoices: [String: String] = [:]
+    @AppStorage("firefoxSigningKeys") static var firefoxSigningKeys: [String: String] = [:]
+    /// Per copy of Firefox: whether to list containers, as a
+    /// `FirefoxContainerMode` raw value. Missing means `.auto`.
+    @AppStorage("firefoxContainerModes") static var firefoxContainerModes: [String: String] = [:]
 
     /// The name to show for an app: its name in Finder, so two copies of the
     /// same browser ("Firefox Home.app", "Firefox Work.app") stay apart even
@@ -147,22 +155,420 @@ class BrowserUtil {
         return filteredUrlsForApplications
     }
     
-    static func openURL(_ urls: [URL], app: URL, isIncognito: Bool) {
+    static func openURL(
+        _ urls: [URL],
+        app: URL,
+        isIncognito: Bool,
+        variant: BrowserVariant? = nil
+    ) {
         guard Bundle(url: app) != nil else {
             return
         }
-        
+
         let configuration = NSWorkspace.OpenConfiguration()
-        
+        var arguments: [String] = []
+
         if isIncognito, let privateArg = privateArgs[settingsKey(for: app)] {
-            configuration.createsNewApplicationInstance = true
-            configuration.arguments = [privateArg] + urls.map(\.absoluteString)
+            arguments.append(privateArg)
         }
-        
+
+        switch variant?.kind {
+        case .chromiumProfile:
+            arguments.append("--profile-directory=\(variant!.value)")
+            arguments += urls.map(\.absoluteString)
+        case .firefoxContainer where !isIncognito:
+            // Containers don't exist in private windows, so a private open
+            // ignores the container.
+            let signingKey = firefoxSigningKeys[settingsKey(for: app)]
+            arguments += urls.compactMap {
+                containerURL(for: $0, container: variant!.value, signingKey: signingKey)?.absoluteString
+            }
+        default:
+            if !arguments.isEmpty {
+                arguments += urls.map(\.absoluteString)
+            }
+        }
+
+        // Arguments go to a new process, which hands the links to the
+        // browser if it is already running.
+        if !arguments.isEmpty {
+            configuration.createsNewApplicationInstance = true
+            configuration.arguments = arguments
+        }
+
         NSWorkspace.shared.open(
-            isIncognito ? [] : urls,
+            arguments.isEmpty ? urls : [],
             withApplicationAt: app,
             configuration: configuration
         )
+    }
+}
+
+// MARK: - Containers and profiles
+
+/// A way to open a browser beyond its default window: a Firefox container
+/// (through the "Open external links in a container" add-on) or a
+/// Chromium-based browser's profile.
+struct BrowserVariant: Codable, Hashable, Identifiable {
+    enum Kind: String, Codable {
+        case firefoxContainer
+        case chromiumProfile
+    }
+
+    var kind: Kind
+    /// The container's name, or the profile's directory ("Profile 1").
+    var value: String
+    /// The name to show.
+    var name: String
+    /// A Firefox container colour name ("blue", "orange", …).
+    var color: String?
+
+    var id: String { "\(kind.rawValue):\(value)" }
+}
+
+/// Whether a copy of Firefox lists its containers in the picker.
+enum FirefoxContainerMode: String, CaseIterable, Identifiable {
+    /// When the container add-on is installed and enabled in the profile.
+    case auto
+    case always
+    case never
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .auto: return "Auto"
+        case .always: return "Always"
+        case .never: return "Never"
+        }
+    }
+}
+
+/// A Firefox profile listed in profiles.ini.
+struct FirefoxProfile: Hashable {
+    var name: String
+    var url: URL
+    var isDefault: Bool
+}
+
+extension BrowserUtil {
+    /// The "Open external links in a container" add-on, which opens
+    /// ext+container: links.
+    static let containerAddOnID = "{f069aec0-43c5-4bbf-b6b4-df95c4326b98}"
+
+    static let firefoxIdentifiers: Set<String> = [
+        "org.mozilla.firefox",
+        "org.mozilla.firefoxdeveloperedition",
+        "org.mozilla.nightly",
+    ]
+
+    /// Where each Chromium-based browser keeps its "Local State" file, under
+    /// ~/Library/Application Support.
+    static let chromiumSupportFolders: [String: String] = [
+        "com.google.Chrome": "Google/Chrome",
+        "com.google.Chrome.beta": "Google/Chrome Beta",
+        "com.google.Chrome.dev": "Google/Chrome Dev",
+        "com.google.Chrome.canary": "Google/Chrome Canary",
+        "org.chromium.Chromium": "Chromium",
+        "com.microsoft.edgemac": "Microsoft Edge",
+        "com.microsoft.edgemac.Beta": "Microsoft Edge Beta",
+        "com.brave.Browser": "BraveSoftware/Brave-Browser",
+        "com.vivaldi.Vivaldi": "Vivaldi",
+    ]
+
+    static var applicationSupport: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support", isDirectory: true)
+    }
+
+    static func isFirefox(_ app: URL) -> Bool {
+        firefoxIdentifiers.contains(Bundle(url: app)?.bundleIdentifier ?? "")
+    }
+
+    /// The profiles in Firefox's profiles.ini. Copies of Firefox share this
+    /// list; which profile a copy uses is chosen in Preferences › Browsers.
+    static func firefoxProfiles() -> [FirefoxProfile] {
+        let firefox = applicationSupport.appendingPathComponent("Firefox", isDirectory: true)
+        guard let ini = try? String(
+            contentsOf: firefox.appendingPathComponent("profiles.ini"),
+            encoding: .utf8
+        ) else {
+            return []
+        }
+
+        var profiles: [FirefoxProfile] = []
+        var section: [String: String] = [:]
+        var inProfile = false
+
+        func flush() {
+            if inProfile, let path = section["Path"] {
+                let url = section["IsRelative"] == "0"
+                    ? URL(fileURLWithPath: path, isDirectory: true)
+                    : firefox.appendingPathComponent(path, isDirectory: true)
+                profiles.append(
+                    FirefoxProfile(
+                        name: section["Name"] ?? url.lastPathComponent,
+                        url: url,
+                        isDefault: section["Default"] == "1"
+                    )
+                )
+            }
+            section = [:]
+        }
+
+        for rawLine in ini.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("[") && line.hasSuffix("]") {
+                flush()
+                inProfile = line.hasPrefix("[Profile")
+            } else if let equals = line.firstIndex(of: "=") {
+                let key = String(line[..<equals])
+                let value = String(line[line.index(after: equals)...])
+                section[key] = value
+            }
+        }
+        flush()
+
+        return profiles
+    }
+
+    /// The profile whose containers a copy of Firefox offers: the one chosen
+    /// in Preferences, else the only or default profile.
+    static func firefoxProfile(for app: URL) -> FirefoxProfile? {
+        let profiles = firefoxProfiles()
+        let chosen = firefoxProfileChoices[settingsKey(for: app)]
+
+        return profiles.first { $0.url.path == chosen }
+            ?? (profiles.count == 1 ? profiles.first : nil)
+            ?? profiles.first { $0.isDefault }
+            ?? profiles.first
+    }
+
+    static func firefoxContainerMode(for app: URL) -> FirefoxContainerMode {
+        firefoxContainerModes[settingsKey(for: app)]
+            .flatMap(FirefoxContainerMode.init(rawValue:)) ?? .auto
+    }
+
+    /// Whether the container add-on is installed and enabled in a profile,
+    /// from the profile's extensions.json.
+    static func hasContainerAddOn(in profile: FirefoxProfile) -> Bool {
+        struct AddOn: Decodable {
+            var id: String?
+            var active: Bool?
+        }
+        struct Extensions: Decodable {
+            var addons: [AddOn]
+        }
+
+        guard let data = try? Data(contentsOf: profile.url.appendingPathComponent("extensions.json")),
+              let extensions = try? JSONDecoder().decode(Extensions.self, from: data)
+        else {
+            return false
+        }
+
+        return extensions.addons.contains {
+            $0.id == containerAddOnID && $0.active == true
+        }
+    }
+
+    /// Whether a copy of Firefox lists containers, given its mode and the
+    /// profile it uses.
+    static func showsContainers(for app: URL, profile: FirefoxProfile?) -> Bool {
+        switch firefoxContainerMode(for: app) {
+        case .always:
+            return true
+        case .never:
+            return false
+        case .auto:
+            return profile.map(hasContainerAddOn(in:)) ?? false
+        }
+    }
+
+    /// The containers in a Firefox profile's containers.json. Built-in
+    /// containers have no name in the file, only a localisation id.
+    static func firefoxContainers(in profile: FirefoxProfile) -> [BrowserVariant] {
+        struct Identity: Decodable {
+            var name: String?
+            var l10nID: String?
+            var color: String?
+            var `public`: Bool?
+        }
+        struct Containers: Decodable {
+            var identities: [Identity]
+        }
+
+        let builtInNames = [
+            "userContextPersonal.label": "Personal",
+            "userContextWork.label": "Work",
+            "userContextBanking.label": "Banking",
+            "userContextShopping.label": "Shopping",
+        ]
+
+        guard let data = try? Data(contentsOf: profile.url.appendingPathComponent("containers.json")),
+              let containers = try? JSONDecoder().decode(Containers.self, from: data)
+        else {
+            return []
+        }
+
+        return containers.identities.compactMap { identity in
+            guard identity.public ?? true,
+                  let name = identity.name ?? identity.l10nID.flatMap({ builtInNames[$0] }),
+                  !name.isEmpty
+            else {
+                return nil
+            }
+            return BrowserVariant(
+                kind: .firefoxContainer,
+                value: name,
+                name: name,
+                color: identity.color
+            )
+        }
+    }
+
+    /// The profiles of a Chromium-based browser, in the browser's own order.
+    /// Empty when it has only one, since there is nothing to choose.
+    static func chromiumProfiles(for app: URL) -> [BrowserVariant] {
+        struct ProfileInfo: Decodable {
+            var name: String?
+        }
+        struct LocalState: Decodable {
+            struct Profile: Decodable {
+                var info_cache: [String: ProfileInfo]?
+                var profiles_order: [String]?
+            }
+            var profile: Profile?
+        }
+
+        guard let identifier = Bundle(url: app)?.bundleIdentifier,
+              let folder = chromiumSupportFolders[identifier],
+              let data = try? Data(
+                contentsOf: applicationSupport
+                    .appendingPathComponent(folder, isDirectory: true)
+                    .appendingPathComponent("Local State")
+              ),
+              let state = try? JSONDecoder().decode(LocalState.self, from: data),
+              let cache = state.profile?.info_cache,
+              cache.count > 1
+        else {
+            return []
+        }
+
+        let order = state.profile?.profiles_order ?? []
+        let directories = order.filter { cache[$0] != nil }
+            + cache.keys.filter { !order.contains($0) }.sorted()
+
+        return directories.map { directory in
+            BrowserVariant(
+                kind: .chromiumProfile,
+                value: directory,
+                name: cache[directory]?.name ?? directory
+            )
+        }
+    }
+
+    /// The containers or profiles to offer for each browser, keyed by
+    /// `settingsKey(for:)`. Firefox containers follow each copy's mode, since
+    /// opening them needs an add-on.
+    static func loadVariants(for browsers: [URL]) -> [String: [BrowserVariant]] {
+        var result: [String: [BrowserVariant]] = [:]
+
+        for browser in browsers {
+            let variants: [BrowserVariant]
+            if isFirefox(browser) {
+                let profile = firefoxProfile(for: browser)
+                variants = showsContainers(for: browser, profile: profile)
+                    ? profile.map(firefoxContainers(in:)) ?? []
+                    : []
+            } else {
+                variants = chromiumProfiles(for: browser)
+            }
+
+            if !variants.isEmpty {
+                result[settingsKey(for: browser)] = variants
+            }
+        }
+
+        return result
+    }
+
+    /// The link the container add-on handles:
+    /// ext+container:name=<container>&url=<link>[&signature=<hmac>]
+    ///
+    /// Without a signature the add-on asks before opening, so a forged link
+    /// can't silently open a site in a container. With the add-on's signing
+    /// key (from its settings) the link opens straight away.
+    static func containerURL(for url: URL, container: String, signingKey: String? = nil) -> URL? {
+        let link = addOnNormalizedLink(url)
+        var query = "name=\(formEncode(container))&url=\(formEncode(link))"
+
+        if let signingKey, !signingKey.isEmpty,
+           let signature = containerSignature(container: container, link: link, hexKey: signingKey) {
+            query += "&signature=\(signature)"
+        }
+
+        return URL(string: "ext+container:" + query)
+    }
+
+    /// HMAC-SHA256 of the sorted query string the add-on rebuilds from the
+    /// link ("name=…&url=…"), as lowercase hex.
+    static func containerSignature(container: String, link: String, hexKey: String) -> String? {
+        let hex = hexKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard hex.count.isMultiple(of: 2), !hex.isEmpty else {
+            return nil
+        }
+
+        var keyBytes: [UInt8] = []
+        var index = hex.startIndex
+        while index < hex.endIndex {
+            let next = hex.index(index, offsetBy: 2)
+            guard let byte = UInt8(hex[index..<next], radix: 16) else {
+                return nil
+            }
+            keyBytes.append(byte)
+            index = next
+        }
+
+        let payload = "name=\(formEncode(container))&url=\(formEncode(link))"
+        let code = HMAC<SHA256>.authenticationCode(
+            for: Data(payload.utf8),
+            using: SymmetricKey(data: keyBytes)
+        )
+        return code.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// application/x-www-form-urlencoded, byte for byte as a browser's
+    /// URLSearchParams writes it, so the signature matches the add-on's.
+    static func formEncode(_ value: String) -> String {
+        var encoded = ""
+        for byte in value.utf8 {
+            switch byte {
+            case 0x2A, 0x2D, 0x2E, 0x5F, 0x30...0x39, 0x41...0x5A, 0x61...0x7A:
+                encoded.append(Character(UnicodeScalar(byte)))
+            case 0x20:
+                encoded.append("+")
+            default:
+                encoded += String(format: "%%%02X", byte)
+            }
+        }
+        return encoded
+    }
+
+    /// The add-on signs the link as a browser normalises it. Apply the
+    /// common cases (lowercase scheme and host, "/" for an empty path); if a
+    /// link still differs, the add-on just asks before opening it.
+    static func addOnNormalizedLink(_ url: URL) -> String {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.host != nil
+        else {
+            return url.absoluteString
+        }
+
+        components.scheme = components.scheme?.lowercased()
+        components.host = components.host?.lowercased()
+        if components.path.isEmpty {
+            components.path = "/"
+        }
+        return components.url?.absoluteString ?? url.absoluteString
     }
 }

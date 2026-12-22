@@ -162,7 +162,10 @@ struct RuleForm: View {
                     onSave(
                         Rule(
                             regex: regex,
-                            app: url
+                            app: url,
+                            // A container or profile belongs to one app, so
+                            // drop it when the rule now opens another.
+                            variant: url == rule?.app ? rule?.variant : nil
                         )
                     )
                 }) {

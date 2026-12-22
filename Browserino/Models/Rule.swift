@@ -10,6 +10,8 @@ import Foundation
 struct Rule: Hashable, Codable {
     var regex: String
     var app: URL
+    /// The container or profile to open in. Older saved rules have none.
+    var variant: BrowserVariant?
 }
 
 extension Rule {

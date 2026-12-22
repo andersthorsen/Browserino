@@ -147,7 +147,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     BrowserUtil.openURL(
                         processedUrls,
                         app: rule.app,
-                        isIncognito: false
+                        isIncognito: false,
+                        variant: rule.variant
                     )
                     return
                 }
