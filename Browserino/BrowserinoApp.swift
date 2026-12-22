@@ -195,10 +195,41 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     
     func windowDidResignKey(_ notification: Notification) {
-        if selectorWindow!.hidesOnDeactivate {
-            selectorWindow!.contentView = nil
-            selectorWindow!.close()
+        // hidesOnDeactivate is false while the picker is still opening.
+        guard let selectorWindow, selectorWindow.hidesOnDeactivate else {
+            return
         }
+
+        // Decide once AppKit has finished moving focus, so the new key
+        // window is known.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let selectorWindow = self.selectorWindow, selectorWindow.isVisible else {
+                return
+            }
+
+            // Focus moved to another Browserino window, such as Settings
+            // (bringing Browserino forward for a link often hands focus back
+            // to it). Keep the picker: it floats above, and a click brings
+            // it back.
+            if NSApp.isActive, let keyWindow = NSApp.keyWindow, keyWindow !== selectorWindow {
+                return
+            }
+            if selectorWindow.isKeyWindow {
+                return
+            }
+
+            self.dismissPicker()
+        }
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        // Another app came forward (often the browser just chosen).
+        dismissPicker()
+    }
+
+    func dismissPicker() {
+        selectorWindow?.contentView = nil
+        selectorWindow?.close()
     }
     
     func getScreenWithMouse() -> NSScreen? {
