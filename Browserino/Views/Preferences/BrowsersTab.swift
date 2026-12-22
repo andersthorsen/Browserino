@@ -215,6 +215,14 @@ struct FirefoxContainerSettings: View {
         )
     }
 
+    /// "work · Firefox Work (x9y8w7v6.work)": the profile's name, the copy
+    /// of Firefox that last used it, and its folder name.
+    private func profileLabel(_ profile: FirefoxProfile) -> String {
+        let user = BrowserUtil.lastUsedApp(of: profile).map(BrowserUtil.displayName(for:))
+        let name = [profile.name, user].compactMap { $0 }.joined(separator: " \u{00B7} ")
+        return "\(name) (\(profile.url.lastPathComponent))"
+    }
+
     /// What Auto found, shown next to the mode picker.
     private var detection: String {
         // Read the stored values so the label updates when they change.
@@ -288,12 +296,21 @@ struct FirefoxContainerSettings: View {
             } else {
                 Picker("from", selection: profileChoice) {
                     ForEach(profiles, id: \.url) { profile in
-                        Text(profile.name).tag(profile.url.path)
+                        Text(profileLabel(profile)).tag(profile.url.path)
                     }
                 }
                 .pickerStyle(.menu)
                 .fixedSize()
                 .disabled(profiles.count < 2)
+
+                ProfileHelpButton(
+                    title: "Which profile is \(BrowserUtil.displayName(for: browser))?",
+                    steps: [
+                        "Each profile is marked with the copy of Firefox that last used it, and \(BrowserUtil.displayName(for: browser)) picks its own automatically.",
+                        "To check, open about:support in \(BrowserUtil.displayName(for: browser)). Profile Folder ends with the folder name shown in brackets in this menu.",
+                    ],
+                    copyText: "about:support"
+                )
             }
 
             SecureField("Signing key (optional)", text: signingKey)

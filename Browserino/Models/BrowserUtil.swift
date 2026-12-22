@@ -392,9 +392,47 @@ extension BrowserUtil {
         let chosen = firefoxProfileChoices[settingsKey(for: app)]
 
         return profiles.first { $0.url.path == chosen }
+            ?? profileLastUsed(by: app, among: profiles)
             ?? (profiles.count == 1 ? profiles.first : nil)
             ?? profiles.first { $0.isDefault }
             ?? profiles.first
+    }
+
+    /// The Firefox app that last used a profile, from the LastPlatformDir
+    /// line in the profile's compatibility.ini
+    /// ("/Applications/Firefox Work.app/Contents/Resources").
+    static func lastUsedApp(of profile: FirefoxProfile) -> URL? {
+        guard let ini = try? String(
+            contentsOf: profile.url.appendingPathComponent("compatibility.ini"),
+            encoding: .utf8
+        ),
+            let line = ini.components(separatedBy: .newlines)
+                .first(where: { $0.hasPrefix("LastPlatformDir=") }),
+            let appEnd = line.range(of: ".app", options: .backwards)
+        else {
+            return nil
+        }
+
+        let path = String(line[line.index(line.startIndex, offsetBy: "LastPlatformDir=".count)..<appEnd.upperBound])
+        return URL(fileURLWithPath: path, isDirectory: true)
+    }
+
+    /// The profile a copy of Firefox used most recently, so each copy finds
+    /// its own profile without asking.
+    static func profileLastUsed(by app: URL, among profiles: [FirefoxProfile]) -> FirefoxProfile? {
+        let key = settingsKey(for: app)
+        let used = profiles.filter { profile in
+            lastUsedApp(of: profile).map(settingsKey(for:)) == key
+        }
+
+        func modified(_ profile: FirefoxProfile) -> Date {
+            let attributes = try? FileManager.default.attributesOfItem(
+                atPath: profile.url.appendingPathComponent("compatibility.ini").path
+            )
+            return attributes?[.modificationDate] as? Date ?? .distantPast
+        }
+
+        return used.max { modified($0) < modified($1) }
     }
 
     static func firefoxContainerMode(for app: URL) -> FirefoxContainerMode {
