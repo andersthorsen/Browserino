@@ -391,11 +391,23 @@ extension BrowserUtil {
         let profiles = firefoxProfiles()
         let chosen = firefoxProfileChoices[settingsKey(for: app)]
 
+        if let chosen, !profiles.contains(where: { $0.url.path == chosen }) {
+            let folder = URL(fileURLWithPath: chosen, isDirectory: true)
+            if isFirefoxProfileFolder(folder) {
+                return FirefoxProfile(name: folder.lastPathComponent, url: folder, isDefault: false)
+            }
+        }
+
         return profiles.first { $0.url.path == chosen }
             ?? profileLastUsed(by: app, among: profiles)
             ?? (profiles.count == 1 ? profiles.first : nil)
             ?? profiles.first { $0.isDefault }
             ?? profiles.first
+    }
+
+    /// Whether a folder looks like a Firefox profile.
+    static func isFirefoxProfileFolder(_ folder: URL) -> Bool {
+        FileManager.default.fileExists(atPath: folder.appendingPathComponent("prefs.js").path)
     }
 
     /// The Firefox app that last used a profile, from the LastPlatformDir

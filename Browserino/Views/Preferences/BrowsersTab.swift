@@ -201,11 +201,54 @@ struct FirefoxContainerSettings: View {
         BrowserUtil.settingsKey(for: browser)
     }
 
+    private static let otherFolderTag = "\u{1F}other"
+
     private var profileChoice: Binding<String> {
         .init(
-            get: { profileChoices[key] ?? BrowserUtil.firefoxProfile(for: browser)?.url.path ?? "" },
-            set: { profileChoices[key] = $0 }
+            get: { BrowserUtil.firefoxProfile(for: browser)?.url.path ?? "" },
+            set: { value in
+                if value == Self.otherFolderTag {
+                    // Let the menu close before the dialog opens.
+                    DispatchQueue.main.async(execute: chooseOtherFolder)
+                } else {
+                    profileChoices[key] = value
+                    importFailed = false
+                }
+            }
         )
+    }
+
+    /// The listed profiles, plus a folder chosen with "Other folder…".
+    private var menuProfiles: [FirefoxProfile] {
+        _ = profileChoices[key]
+        guard let current = BrowserUtil.firefoxProfile(for: browser),
+              !profiles.contains(where: { $0.url.path == current.url.path })
+        else {
+            return profiles
+        }
+        return profiles + [current]
+    }
+
+    /// Use a profile folder Firefox's own list doesn't name, such as one a
+    /// copy is started with by path.
+    private func chooseOtherFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Use Profile"
+        panel.message = "Choose the profile folder of \(BrowserUtil.displayName(for: browser)). about:support in that Firefox shows it as Profile Folder."
+        panel.directoryURL = BrowserUtil.firefoxProfile(for: browser)?.url.deletingLastPathComponent()
+
+        guard panel.runModal() == .OK, let folder = panel.url else {
+            return
+        }
+        if BrowserUtil.isFirefoxProfileFolder(folder) {
+            profileChoices[key] = folder.standardizedFileURL.path
+            importFailed = false
+        } else {
+            importFailed = true
+        }
     }
 
     private var mode: Binding<FirefoxContainerMode> {
@@ -231,7 +274,9 @@ struct FirefoxContainerSettings: View {
         guard let source = BrowserUtil.containerSource(for: browser) else {
             return canReadLive ? "no profile" : "choose a profile"
         }
-        return source.hasAddOn ? "add-on found" : "add-on not found"
+        let count = source.containers.count
+        let containers = count == 1 ? "1 container" : "\(count) containers"
+        return (source.hasAddOn ? "add-on found" : "add-on not found") + " \u{00B7} " + containers
     }
 
     /// Ask for this copy's profile folder and read its containers once.
@@ -290,18 +335,21 @@ struct FirefoxContainerSettings: View {
                 .foregroundStyle(importFailed ? .red : .secondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
-            } else if profiles.isEmpty {
-                Text("No Firefox profiles found")
-                    .foregroundStyle(.secondary)
             } else {
                 Picker("from", selection: profileChoice) {
-                    ForEach(profiles, id: \.url) { profile in
+                    ForEach(menuProfiles, id: \.url) { profile in
                         Text(profileLabel(profile)).tag(profile.url.path)
                     }
+                    Divider()
+                    Text("Other folder\u{2026}").tag(Self.otherFolderTag)
                 }
                 .pickerStyle(.menu)
                 .fixedSize()
-                .disabled(profiles.count < 2)
+
+                if importFailed {
+                    Text("That folder isn't a Firefox profile")
+                        .foregroundStyle(.red)
+                }
 
                 ProfileHelpButton(
                     title: "Which profile is \(BrowserUtil.displayName(for: browser))?",
