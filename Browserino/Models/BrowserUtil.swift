@@ -23,6 +23,12 @@ class BrowserUtil {
     /// Per copy of Firefox: whether to list containers, as a
     /// `FirefoxContainerMode` raw value. Missing means `.auto`.
     @AppStorage("firefoxContainerModes") static var firefoxContainerModes: [String: String] = [:]
+    /// Per copy of Firefox: containers read from a profile folder the user
+    /// chose, for when macOS blocks reading Firefox's data directly.
+    @AppStorage("firefoxImportedProfiles") static var firefoxImportedProfiles: [String: ImportedFirefoxProfile] = [:]
+    /// Per Chromium-based browser: profiles read from the folder the user
+    /// chose, for when macOS blocks reading its data directly.
+    @AppStorage("chromiumImportedProfiles") static var chromiumImportedProfiles: [String: [BrowserVariant]] = [:]
 
     /// The name to show for an app: its name in Finder, so two copies of the
     /// same browser ("Firefox Home.app", "Firefox Work.app") stay apart even
@@ -244,6 +250,23 @@ enum FirefoxContainerMode: String, CaseIterable, Identifiable {
     }
 }
 
+/// Whether Browserino can read a browser's data folder. macOS protects web
+/// browsers' data; when it is blocked, the user picks the profile folder
+/// in an Open dialog instead, which grants that one folder.
+enum BrowserDataAccess {
+    case readable
+    case missing
+    case blocked
+}
+
+/// What Browserino saved from a Firefox profile folder the user chose. The
+/// container list rarely changes, so a copy is enough; "Re-import" updates it.
+struct ImportedFirefoxProfile: Codable, Hashable {
+    var path: String
+    var containers: [BrowserVariant]
+    var hasAddOn: Bool
+}
+
 /// A Firefox profile listed in profiles.ini.
 struct FirefoxProfile: Hashable {
     var name: String
@@ -279,6 +302,34 @@ extension BrowserUtil {
     static var applicationSupport: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support", isDirectory: true)
+    }
+
+    /// Whether a folder under ~/Library/Application Support can be read.
+    static func dataAccess(forSupportFolder folder: String) -> BrowserDataAccess {
+        let path = applicationSupport.appendingPathComponent(folder, isDirectory: true).path
+
+        do {
+            _ = try FileManager.default.contentsOfDirectory(atPath: path)
+            return .readable
+        } catch let error as NSError {
+            let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError
+            let missing = (error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError)
+                || (underlying?.domain == NSPOSIXErrorDomain && underlying?.code == Int(ENOENT))
+            return missing ? .missing : .blocked
+        }
+    }
+
+    static var firefoxDataAccess: BrowserDataAccess {
+        dataAccess(forSupportFolder: "Firefox")
+    }
+
+    /// True when macOS stops Browserino from reading the data of any of
+    /// these browsers, so their profile folders have to be chosen by hand.
+    static func isBrowserDataBlocked(for browsers: [URL]) -> Bool {
+        browsers.contains { browser in
+            let folder = isFirefox(browser) ? "Firefox" : chromiumSupportFolder(for: browser)
+            return folder.map { dataAccess(forSupportFolder: $0) == .blocked } ?? false
+        }
     }
 
     static func isFirefox(_ app: URL) -> Bool {
@@ -371,17 +422,47 @@ extension BrowserUtil {
         }
     }
 
-    /// Whether a copy of Firefox lists containers, given its mode and the
-    /// profile it uses.
-    static func showsContainers(for app: URL, profile: FirefoxProfile?) -> Bool {
+    /// The containers a copy of Firefox can offer, and whether its profile
+    /// has the container add-on: read live when macOS allows it, else from
+    /// the profile folder the user chose. Nil when neither is available.
+    static func containerSource(for app: URL) -> (containers: [BrowserVariant], hasAddOn: Bool)? {
+        if firefoxDataAccess == .readable, let profile = firefoxProfile(for: app) {
+            return (firefoxContainers(in: profile), hasContainerAddOn(in: profile))
+        }
+        if let imported = firefoxImportedProfiles[settingsKey(for: app)] {
+            return (imported.containers, imported.hasAddOn)
+        }
+        return nil
+    }
+
+    /// Whether a copy of Firefox lists containers, given its mode.
+    static func showsContainers(for app: URL) -> Bool {
         switch firefoxContainerMode(for: app) {
         case .always:
             return true
         case .never:
             return false
         case .auto:
-            return profile.map(hasContainerAddOn(in:)) ?? false
+            return containerSource(for: app)?.hasAddOn ?? false
         }
+    }
+
+    /// Read and keep the containers of a profile folder the user picked in
+    /// an Open dialog. Picking it is what lets Browserino read it when macOS
+    /// otherwise blocks Firefox's data. Nil if it isn't a readable profile.
+    static func importFirefoxProfile(at folder: URL, for app: URL) -> ImportedFirefoxProfile? {
+        guard FileManager.default.isReadableFile(atPath: folder.appendingPathComponent("prefs.js").path) else {
+            return nil
+        }
+
+        let profile = FirefoxProfile(name: folder.lastPathComponent, url: folder, isDefault: false)
+        let imported = ImportedFirefoxProfile(
+            path: folder.path,
+            containers: firefoxContainers(in: profile),
+            hasAddOn: hasContainerAddOn(in: profile)
+        )
+        firefoxImportedProfiles[settingsKey(for: app)] = imported
+        return imported
     }
 
     /// The containers in a Firefox profile's containers.json. Built-in
@@ -426,9 +507,17 @@ extension BrowserUtil {
         }
     }
 
-    /// The profiles of a Chromium-based browser, in the browser's own order.
-    /// Empty when it has only one, since there is nothing to choose.
-    static func chromiumProfiles(for app: URL) -> [BrowserVariant] {
+    static func chromiumSupportFolder(for app: URL) -> String? {
+        Bundle(url: app)?.bundleIdentifier.flatMap { chromiumSupportFolders[$0] }
+    }
+
+    static func isChromium(_ app: URL) -> Bool {
+        chromiumSupportFolder(for: app) != nil
+    }
+
+    /// Every profile listed in a Chromium "Local State" file, in the
+    /// browser's own order. Nil if the file can't be read.
+    static func chromiumProfiles(inLocalState file: URL) -> [BrowserVariant]? {
         struct ProfileInfo: Decodable {
             var name: String?
         }
@@ -440,20 +529,13 @@ extension BrowserUtil {
             var profile: Profile?
         }
 
-        guard let identifier = Bundle(url: app)?.bundleIdentifier,
-              let folder = chromiumSupportFolders[identifier],
-              let data = try? Data(
-                contentsOf: applicationSupport
-                    .appendingPathComponent(folder, isDirectory: true)
-                    .appendingPathComponent("Local State")
-              ),
-              let state = try? JSONDecoder().decode(LocalState.self, from: data),
-              let cache = state.profile?.info_cache,
-              cache.count > 1
+        guard let data = try? Data(contentsOf: file),
+              let state = try? JSONDecoder().decode(LocalState.self, from: data)
         else {
-            return []
+            return nil
         }
 
+        let cache = state.profile?.info_cache ?? [:]
         let order = state.profile?.profiles_order ?? []
         let directories = order.filter { cache[$0] != nil }
             + cache.keys.filter { !order.contains($0) }.sorted()
@@ -467,6 +549,38 @@ extension BrowserUtil {
         }
     }
 
+    /// The profiles of a Chromium-based browser: read live when macOS allows
+    /// it, else from the folder the user chose. Empty when there is only
+    /// one, since there is nothing to choose.
+    static func chromiumProfiles(for app: URL) -> [BrowserVariant] {
+        guard let folder = chromiumSupportFolder(for: app) else {
+            return []
+        }
+
+        let profiles: [BrowserVariant]
+        if dataAccess(forSupportFolder: folder) == .readable {
+            profiles = chromiumProfiles(
+                inLocalState: applicationSupport
+                    .appendingPathComponent(folder, isDirectory: true)
+                    .appendingPathComponent("Local State")
+            ) ?? []
+        } else {
+            profiles = chromiumImportedProfiles[settingsKey(for: app)] ?? []
+        }
+
+        return profiles.count > 1 ? profiles : []
+    }
+
+    /// Read and keep the profile list from a browser folder the user picked
+    /// in an Open dialog (the one holding "Local State"). Nil if unreadable.
+    static func importChromiumProfiles(at folder: URL, for app: URL) -> [BrowserVariant]? {
+        guard let profiles = chromiumProfiles(inLocalState: folder.appendingPathComponent("Local State")) else {
+            return nil
+        }
+        chromiumImportedProfiles[settingsKey(for: app)] = profiles
+        return profiles
+    }
+
     /// The containers or profiles to offer for each browser, keyed by
     /// `settingsKey(for:)`. Firefox containers follow each copy's mode, since
     /// opening them needs an add-on.
@@ -476,9 +590,8 @@ extension BrowserUtil {
         for browser in browsers {
             let variants: [BrowserVariant]
             if isFirefox(browser) {
-                let profile = firefoxProfile(for: browser)
-                variants = showsContainers(for: browser, profile: profile)
-                    ? profile.map(firefoxContainers(in:)) ?? []
+                variants = showsContainers(for: browser)
+                    ? containerSource(for: browser)?.containers ?? []
                     : []
             } else {
                 variants = chromiumProfiles(for: browser)

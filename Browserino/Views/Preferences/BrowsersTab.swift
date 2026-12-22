@@ -13,6 +13,7 @@ struct BrowsersTab: View {
     @AppStorage("privateArgs") private var privateArgs: [String: String] = [:]
 
     @State private var firefoxProfiles: [FirefoxProfile] = []
+    @State private var browserDataBlocked = false
 
     /// Bundle identifiers used by more than one listed browser, e.g. two
     /// copies of Firefox. Those rows also show where each copy lives.
@@ -115,6 +116,9 @@ struct BrowsersTab: View {
                                     browser: browser,
                                     profiles: firefoxProfiles
                                 )
+                            } else if let folder = BrowserUtil.chromiumSupportFolder(for: browser),
+                                      BrowserUtil.dataAccess(forSupportFolder: folder) == .blocked {
+                                ChromiumProfileSettings(browser: browser, supportFolder: folder)
                             }
                         }
                         .padding(10)
@@ -124,6 +128,7 @@ struct BrowsersTab: View {
             }
             .onAppear {
                 firefoxProfiles = BrowserUtil.firefoxProfiles()
+                browserDataBlocked = BrowserUtil.isBrowserDataBlocked(for: browsers)
 
                 if browsers.isEmpty {
                     browsers = BrowserUtil.loadBrowsers(
@@ -140,6 +145,17 @@ struct BrowsersTab: View {
             .frame(maxWidth: .infinity)
 
             VStack(alignment: .leading, spacing: 4) {
+                if browserDataBlocked {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "lock")
+                            .foregroundStyle(.secondary)
+                        Text("macOS protects browsers\u{2019} data, so Browserino only reads a profile folder you choose, once. Use Re-import after adding containers or profiles.")
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .font(.callout)
+                    .padding(.bottom, 4)
+                }
+
                 HStack(spacing: 4) {
                     Text("Firefox containers need this add-on in the profile:")
                         .foregroundStyle(.secondary)
@@ -169,6 +185,17 @@ struct FirefoxContainerSettings: View {
     @AppStorage("firefoxProfiles") private var profileChoices: [String: String] = [:]
     @AppStorage("firefoxSigningKeys") private var signingKeys: [String: String] = [:]
     @AppStorage("firefoxContainerModes") private var modes: [String: String] = [:]
+    @AppStorage("firefoxImportedProfiles") private var importedProfiles: [String: ImportedFirefoxProfile] = [:]
+
+    @State private var importFailed = false
+
+    private var canReadLive: Bool {
+        BrowserUtil.firefoxDataAccess == .readable
+    }
+
+    private var imported: ImportedFirefoxProfile? {
+        importedProfiles[key]
+    }
 
     private var key: String {
         BrowserUtil.settingsKey(for: browser)
@@ -190,14 +217,30 @@ struct FirefoxContainerSettings: View {
 
     /// What Auto found, shown next to the mode picker.
     private var detection: String {
-        let chosenPath = profileChoices[key]
-        let profile = profiles.first { $0.url.path == chosenPath }
-            ?? BrowserUtil.firefoxProfile(for: browser)
+        // Read the stored values so the label updates when they change.
+        _ = (profileChoices[key], importedProfiles[key])
 
-        guard let profile else {
-            return "no profile"
+        guard let source = BrowserUtil.containerSource(for: browser) else {
+            return canReadLive ? "no profile" : "choose a profile"
         }
-        return BrowserUtil.hasContainerAddOn(in: profile) ? "add-on found" : "add-on not found"
+        return source.hasAddOn ? "add-on found" : "add-on not found"
+    }
+
+    /// Ask for this copy's profile folder and read its containers once.
+    private func chooseProfile() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Use Profile"
+        panel.message = "Choose the profile folder of \(BrowserUtil.displayName(for: browser)). about:profiles in that Firefox shows it as its root directory."
+        panel.directoryURL = imported.map { URL(fileURLWithPath: $0.path).deletingLastPathComponent() }
+            ?? BrowserUtil.applicationSupport.appendingPathComponent("Firefox/Profiles", isDirectory: true)
+
+        guard panel.runModal() == .OK, let folder = panel.url else {
+            return
+        }
+        importFailed = BrowserUtil.importFirefoxProfile(at: folder, for: browser) == nil
     }
 
     private var signingKey: Binding<String> {
@@ -217,7 +260,19 @@ struct FirefoxContainerSettings: View {
             .pickerStyle(.menu)
             .fixedSize()
 
-            if profiles.isEmpty {
+            if !canReadLive {
+                Button(imported == nil ? "Choose profile…" : "Re-import…", action: chooseProfile)
+
+                Text(
+                    importFailed
+                        ? "That folder isn't a readable Firefox profile"
+                        : imported.map { "\(URL(fileURLWithPath: $0.path).lastPathComponent): \($0.containers.count) containers" }
+                            ?? "Not chosen yet"
+                )
+                .foregroundStyle(importFailed ? .red : .secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            } else if profiles.isEmpty {
                 Text("No Firefox profiles found")
                     .foregroundStyle(.secondary)
             } else {
@@ -235,6 +290,65 @@ struct FirefoxContainerSettings: View {
                 .font(.system(size: 12).monospaced())
                 .toolTip("Without it the add-on asks before opening each link. Copy it from the add-on's settings.")
                 .disabled(mode.wrappedValue == .never)
+        }
+        .font(.system(size: 12))
+        .padding(.leading, 78)
+    }
+}
+
+/// Lets a Chromium-based browser's profiles be read from a folder the user
+/// picks, when macOS blocks reading them directly.
+struct ChromiumProfileSettings: View {
+    let browser: URL
+    let supportFolder: String
+
+    @AppStorage("chromiumImportedProfiles") private var importedProfiles: [String: [BrowserVariant]] = [:]
+    @State private var importFailed = false
+
+    private var imported: [BrowserVariant]? {
+        importedProfiles[BrowserUtil.settingsKey(for: browser)]
+    }
+
+    private var status: String {
+        if importFailed {
+            return "That folder has no profile list (Local State)"
+        }
+        guard let imported else {
+            return "Not chosen yet \u{00B7} only needed if you use several profiles"
+        }
+        return imported.count == 1 ? "1 profile" : "\(imported.count) profiles"
+    }
+
+    private func chooseFolder() {
+        let name = BrowserUtil.displayName(for: browser)
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Use Folder"
+        panel.message = "Choose the \(name) folder that holds its profiles (it contains a file named \u{201C}Local State\u{201D})."
+        panel.directoryURL = BrowserUtil.applicationSupport
+            .appendingPathComponent(supportFolder, isDirectory: true)
+
+        guard panel.runModal() == .OK, let folder = panel.url else {
+            return
+        }
+        importFailed = BrowserUtil.importChromiumProfiles(at: folder, for: browser) == nil
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Text("Profiles")
+
+            Button(
+                imported == nil ? "Choose \(BrowserUtil.displayName(for: browser)) folder\u{2026}" : "Re-import\u{2026}",
+                action: chooseFolder
+            )
+
+            Text(status)
+                .foregroundStyle(importFailed ? .red : .secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
         }
         .font(.system(size: 12))
         .padding(.leading, 78)
