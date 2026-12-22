@@ -10,15 +10,25 @@ import AppKit
 
 struct Tooltip: NSViewRepresentable {
     let tooltip: String
-    
+
+    /// Shows the tooltip but lets clicks through to the view underneath;
+    /// a plain NSView overlay swallowed them, so buttons with a tooltip
+    /// could not be clicked.
+    final class PassthroughView: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            nil
+        }
+    }
+
     func makeNSView(context: NSViewRepresentableContext<Tooltip>) -> NSView {
-        let view = NSView()
+        let view = PassthroughView()
         view.toolTip = tooltip
 
         return view
     }
-    
+
     func updateNSView(_ nsView: NSView, context: NSViewRepresentableContext<Tooltip>) {
+        nsView.toolTip = tooltip
     }
 }
 
