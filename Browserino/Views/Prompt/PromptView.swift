@@ -8,11 +8,36 @@
 import AppKit
 import SwiftUI
 
+/// One row of the picker: an app that handles the link's host, or a browser.
+enum PromptEntry: Identifiable, Equatable {
+    case app(App)
+    case browser(URL)
+
+    var id: String {
+        switch self {
+        case .app(let app):
+            return "app:\(app.host):\(app.app.path)"
+        case .browser(let browser):
+            return "browser:\(browser.path)"
+        }
+    }
+
+    var appURL: URL {
+        switch self {
+        case .app(let app):
+            return app.app
+        case .browser(let browser):
+            return browser
+        }
+    }
+}
+
 struct PromptView: View {
     @AppStorage("browsers") private var browsers: [URL] = []
     @AppStorage("hiddenBrowsers") private var hiddenBrowsers: [URL] = []
     @AppStorage("apps") private var apps: [App] = []
     @AppStorage("shortcuts") private var shortcuts: [String: String] = [:]
+    @AppStorage("rules") private var rules: [Rule] = []
 
     @AppStorage("copy_closeAfterCopy") private var closeAfterCopy: Bool = false
     @AppStorage("copy_alternativeShortcut") private var alternativeShortcut: Bool = false
@@ -21,22 +46,93 @@ struct PromptView: View {
     let urls: [URL]
 
     @State private var opacityAnimation = 0.0
-    @State private var selected = 0
+    @State private var selectedID: String?
+    @State private var alwaysUseChoice = false
     @FocusState private var focused: Bool
 
     var appsForUrls: [App] {
-        urls.flatMap { url in
+        var seen: Set<App> = []
+
+        return urls.flatMap { url in
             return apps.filter { app in
                 url.matchesHost(app.host)
             }
         }
         .filter {
-            !browsers.contains($0.app)
+            !browsers.contains($0.app) && seen.insert($0).inserted
         }
     }
 
     var visibleBrowsers: [URL] {
         browsers.filter { !hiddenBrowsers.contains($0) }
+    }
+
+    var appEntries: [PromptEntry] {
+        appsForUrls
+            .filter { Bundle(url: $0.app) != nil }
+            .map { .app($0) }
+    }
+
+    var browserEntries: [PromptEntry] {
+        visibleBrowsers
+            .filter { Bundle(url: $0) != nil }
+            .map { .browser($0) }
+    }
+
+    /// Every row, in the order shown.
+    var entries: [PromptEntry] {
+        appsAtTop ? appEntries + browserEntries : browserEntries + appEntries
+    }
+
+    var selectedEntry: PromptEntry? {
+        entries.first { $0.id == selectedID } ?? entries.first
+    }
+
+    /// The host an "always" rule would cover. Only offered for a single link.
+    var ruleHost: String? {
+        guard urls.count == 1, let host = urls.first?.host(), !host.isEmpty else {
+            return nil
+        }
+        return host
+    }
+
+    func moveSelection(by offset: Int) -> PromptEntry? {
+        let list = entries
+        guard !list.isEmpty else {
+            return nil
+        }
+
+        let current = list.firstIndex { $0.id == selectedEntry?.id } ?? 0
+        let next = list[min(max(current + offset, 0), list.count - 1)]
+        selectedID = next.id
+        return next
+    }
+
+    func open(_ entry: PromptEntry, isIncognito: Bool) {
+        switch entry {
+        case .app(let app):
+            openUrlsInApp(app: app)
+        case .browser(let browser):
+            // A rule can't say "private window", so private opens are not saved.
+            if alwaysUseChoice && !isIncognito {
+                saveRule(app: browser)
+            }
+            BrowserUtil.openURL(
+                urls,
+                app: browser,
+                isIncognito: isIncognito
+            )
+        }
+    }
+
+    /// Remember the choice as a rule, so links to this host skip the picker.
+    func saveRule(app: URL) {
+        guard urls.count == 1, let url = urls.first, let regex = Rule.hostPattern(for: url) else {
+            return
+        }
+
+        rules.removeAll { $0.regex == regex }
+        rules.append(Rule(regex: regex, app: app))
     }
 
     func openUrlsInApp(app: App) {
@@ -62,142 +158,153 @@ struct PromptView: View {
         )
     }
 
+    func subtitle(for entry: PromptEntry) -> String? {
+        switch entry {
+        case .app(let app):
+            return "Handles \(app.host)"
+        case .browser(let browser):
+            return BrowserUtil.versionDescription(for: browser)
+        }
+    }
+
+    func copyLink() {
+        let pasteboard = NSPasteboard.general
+        pasteboard.declareTypes([.string], owner: nil)
+        pasteboard.setString(urls.first?.absoluteString ?? "", forType: .string)
+
+        if closeAfterCopy {
+            NSApplication.shared.keyWindow?.close()
+        }
+    }
+
+    @ViewBuilder
+    func rows(_ list: [PromptEntry]) -> some View {
+        ForEach(list) { entry in
+            PromptItem(
+                app: entry.appURL,
+                subtitle: subtitle(for: entry),
+                shortcut: shortcuts[BrowserUtil.settingsKey(for: entry.appURL)]
+            ) {
+                if case .browser = entry {
+                    open(entry, isIncognito: NSEvent.modifierFlags.contains(.shift))
+                } else {
+                    open(entry, isIncognito: false)
+                }
+            }
+            .id(entry.id)
+            .buttonStyle(
+                SelectButtonStyle(
+                    selected: entry.id == selectedEntry?.id
+                )
+            )
+        }
+    }
+
+    var header: some View {
+        HStack(alignment: .top, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(urls.first?.host() ?? "Link")
+                    .font(.system(size: 15, weight: .semibold))
+                    .lineLimit(1)
+
+                Text(urls.count > 1 ? "\(urls.count) links" : urls.first?.absoluteString ?? "")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .toolTip(urls.map(\.absoluteString).joined(separator: "\n"))
+            }
+
+            Spacer(minLength: 8)
+
+            Button(action: copyLink) {
+                Image(systemName: "doc.on.doc")
+                    .font(.system(size: 13))
+                    .frame(width: 26, height: 26)
+                    .contentShape(.rect)
+            }
+            .buttonStyle(.borderless)
+            .disabled(urls.isEmpty)
+            .keyboardShortcut(
+                KeyEquivalent("c"),
+                modifiers: alternativeShortcut ? [.command] : [.command, .option]
+            )
+            .toolTip("Copy link")
+        }
+        .padding(.horizontal, 6)
+    }
+
+    var footer: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle(isOn: $alwaysUseChoice) {
+                Text(
+                    ruleHost.map { "Always use this choice for \($0)" }
+                        ?? "Always use this choice for this site"
+                )
+                .lineLimit(1)
+                .truncationMode(.middle)
+            }
+            .toggleStyle(.checkbox)
+            .font(.system(size: 12))
+            .focusable(false)
+            .disabled(ruleHost == nil)
+            .toolTip("Adds a rule in Preferences › Rules. Not saved for private windows or apps.")
+
+            HStack(spacing: 12) {
+                Text("↵ open")
+                Text("⇧↵ private")
+                Text("↑↓ move")
+                Text("esc cancel")
+            }
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     var body: some View {
-        VStack {
+        VStack(spacing: 8) {
+            header
+
+            Divider()
+
             ScrollViewReader { scrollViewProxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 2) {
-                        if !appsForUrls.isEmpty && appsAtTop {
-                            ForEach(Array(appsForUrls.enumerated()), id: \.offset) { index, app in
-                                if let bundle = Bundle(url: app.app) {
-                                    PromptItem(
-                                        browser: app.app,
-                                        urls: urls,
-                                        bundle: bundle,
-                                        shortcut: shortcuts[BrowserUtil.settingsKey(for: bundle.bundleURL)]
-                                    ) {
-                                        openUrlsInApp(app: app)
-                                    }
-                                    .id(index)
-                                    .buttonStyle(
-                                        SelectButtonStyle(
-                                            selected: selected == index
-                                        )
-                                    )
-                                }
-                            }
-                            
+                        let first = appsAtTop ? appEntries : browserEntries
+                        let second = appsAtTop ? browserEntries : appEntries
+
+                        rows(first)
+
+                        if !first.isEmpty && !second.isEmpty {
                             Divider()
                         }
-                        
-                        ForEach(Array(visibleBrowsers.enumerated()), id: \.offset) {
-                            index, browser in
-                            if let bundle = Bundle(url: browser) {
-                                PromptItem(
-                                    browser: browser,
-                                    urls: urls,
-                                    bundle: bundle,
-                                    shortcut: shortcuts[BrowserUtil.settingsKey(for: bundle.bundleURL)]
-                                ) {
-                                    BrowserUtil.openURL(
-                                        urls,
-                                        app: browser,
-                                        isIncognito: NSEvent.modifierFlags.contains(.shift)
-                                    )
-                                }
-                                .id(index + (appsAtTop ? appsForUrls.count : 0))
-                                .buttonStyle(
-                                    SelectButtonStyle(
-                                        selected: selected == index + (appsAtTop ? appsForUrls.count : 0)
-                                    )
-                                )
-                            }
-                        }
 
-                        if !appsForUrls.isEmpty && !appsAtTop {
-                            Divider()
-
-                            ForEach(Array(appsForUrls.enumerated()), id: \.offset) { index, app in
-                                if let bundle = Bundle(url: app.app) {
-                                    PromptItem(
-                                        browser: app.app,
-                                        urls: urls,
-                                        bundle: bundle,
-                                        shortcut: shortcuts[BrowserUtil.settingsKey(for: bundle.bundleURL)]
-                                    ) {
-                                        openUrlsInApp(app: app)
-                                    }
-                                    .id(visibleBrowsers.count + index)
-                                    .buttonStyle(
-                                        SelectButtonStyle(
-                                            selected: selected == visibleBrowsers.count + index
-                                        )
-                                    )
-                                }
-                            }
-                        }
+                        rows(second)
                     }
                 }
                 .focusable()
                 .focusEffectDisabledCompat()
                 .focused($focused)
                 .onMoveCommand { command in
-                    if command == .up {
-                        selected = max(0, selected - 1)
-                        scrollViewProxy.scrollTo(selected, anchor: .center)
-                    } else if command == .down {
-                        selected = min(visibleBrowsers.count + appsForUrls.count - 1, selected + 1)
-                        scrollViewProxy.scrollTo(selected, anchor: .center)
+                    let offset = command == .up ? -1 : command == .down ? 1 : 0
+                    if offset != 0, let entry = moveSelection(by: offset) {
+                        scrollViewProxy.scrollTo(entry.id, anchor: .center)
                     }
                 }
                 .background {
                     Button(action: {
-                        if appsAtTop {
-                            if selected < appsForUrls.count {
-                                openUrlsInApp(app: appsForUrls[selected])
-                            } else {
-                                BrowserUtil.openURL(
-                                    urls,
-                                    app: visibleBrowsers[selected - appsForUrls.count],
-                                    isIncognito: false
-                                )
-                            }
-                        } else {
-                            if selected < visibleBrowsers.count {
-                                BrowserUtil.openURL(
-                                    urls,
-                                    app: visibleBrowsers[selected],
-                                    isIncognito: false
-                                )
-                            } else {
-                                openUrlsInApp(app: appsForUrls[selected - visibleBrowsers.count])
-                            }
+                        if let entry = selectedEntry {
+                            open(entry, isIncognito: false)
                         }
                     }) {}
                     .opacity(0)
                     .keyboardShortcut(.defaultAction)
 
                     Button(action: {
-                        if appsAtTop {
-                            if selected < appsForUrls.count {
-                                openUrlsInApp(app: appsForUrls[selected])
-                            } else {
-                                BrowserUtil.openURL(
-                                    urls,
-                                    app: visibleBrowsers[selected - appsForUrls.count],
-                                    isIncognito: true
-                                )
-                            }
-                        } else {
-                            if selected < visibleBrowsers.count {
-                                BrowserUtil.openURL(
-                                    urls,
-                                    app: visibleBrowsers[selected],
-                                    isIncognito: true
-                                )
-                            } else {
-                                openUrlsInApp(app: appsForUrls[selected - visibleBrowsers.count])
-                            }
+                        if let entry = selectedEntry {
+                            open(entry, isIncognito: true)
                         }
                     }) {}
                     .opacity(0)
@@ -220,27 +327,7 @@ struct PromptView: View {
 
             Divider()
 
-            if let host = urls.first?.host() {
-                Button(action: {
-                    let pasteboard = NSPasteboard.general
-                    pasteboard.declareTypes([.string], owner: nil)
-                    pasteboard.setString(urls.first?.absoluteString ?? "", forType: .string)
-
-                    if closeAfterCopy {
-                        NSApplication.shared.keyWindow?.close()
-                    }
-                }) {
-                    Text(
-                        host
-                    )
-                }
-                .buttonStyle(.plain)
-                .keyboardShortcut(
-                    KeyEquivalent("c"),
-                    modifiers: alternativeShortcut ? [.command] : [.command, .option]
-                )
-                .toolTip(urls.first?.absoluteString ?? "")
-            }
+            footer
         }
         .padding(12)
         .frame(

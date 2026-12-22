@@ -9,8 +9,10 @@ import Foundation
 import AppKit
 
 class BrowserinoWindow: NSPanel {
-    static let selectorWidth: CGFloat = 250
-    static let selectorHeight: CGFloat = 200
+    static let selectorWidth: CGFloat = 380
+    static let selectorHeight: CGFloat = 340
+    static let minimumWidth: CGFloat = 300
+    static let minimumHeight: CGFloat = 220
     
     public convenience init() {
         self.init(
@@ -22,13 +24,15 @@ class BrowserinoWindow: NSPanel {
         
         self.titlebarAppearsTransparent = true
         self.titleVisibility = .hidden
-        self.minSize = NSSize(width: Self.selectorWidth, height: Self.selectorHeight)
+        self.minSize = NSSize(width: Self.minimumWidth, height: Self.minimumHeight)
         
         self.standardWindowButton(.miniaturizeButton)?.isHidden = true
         self.standardWindowButton(.closeButton)?.isHidden = true
         self.standardWindowButton(.zoomButton)?.isHidden = true
         
-        self.setFrameAutosaveName("prompt_Size")
+        // A new name so the larger default applies once to existing installs,
+        // instead of the size saved for the old, smaller picker.
+        self.setFrameAutosaveName("prompt_Size_v2")
         
         self.collectionBehavior = [.stationary, .ignoresCycle, .fullScreenAuxiliary, .canJoinAllSpaces]
         self.isOpaque = false

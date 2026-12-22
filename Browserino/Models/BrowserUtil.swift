@@ -31,6 +31,30 @@ class BrowserUtil {
         return name
     }
 
+    /// A second line for the picker: the bundle's own name and version when
+    /// the shown name differs ("Firefox 146" under "Firefox Work"), else the
+    /// version alone.
+    static func versionDescription(for app: URL) -> String? {
+        guard let info = Bundle(url: app)?.infoDictionary else {
+            return nil
+        }
+
+        let bundleName = info["CFBundleName"] as? String
+        let version = info["CFBundleShortVersionString"] as? String
+        let renamed = bundleName != nil && bundleName != displayName(for: app)
+
+        switch (bundleName, version) {
+        case let (name?, version?) where renamed:
+            return "\(name) \(version)"
+        case let (name?, nil) where renamed:
+            return name
+        case let (_, version?):
+            return "Version \(version)"
+        default:
+            return nil
+        }
+    }
+
     /// The key that per-app settings (shortcuts, private arguments) are stored
     /// under. It is the app's path, not its bundle identifier, because copies
     /// of one browser share an identifier but need their own settings.
