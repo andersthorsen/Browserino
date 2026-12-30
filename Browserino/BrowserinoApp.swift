@@ -225,17 +225,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         let screen = getScreenWithMouse()!.visibleFrame
-        
+        let margin = BrowserinoWindow.screenMargin
+
         selectorWindow?.setFrameOrigin(
             NSPoint(
                 x: clamp(
-                    min: screen.minX + 20,
-                    max: screen.maxX - selectorWindow!.frame.width - 20,
+                    min: screen.minX + margin,
+                    max: screen.maxX - selectorWindow!.frame.width - margin,
                     value: NSEvent.mouseLocation.x - selectorWindow!.frame.width / 2
                 ),
                 y: clamp(
-                    min: screen.minY + 20,
-                    max: screen.maxY - selectorWindow!.frame.height - 20,
+                    min: screen.minY + margin,
+                    max: screen.maxY - selectorWindow!.frame.height - margin,
                     value: NSEvent.mouseLocation.y - (selectorWindow!.frame.height - 30)
                 )
             )
@@ -247,7 +248,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         selectorWindow!.contentView = NSHostingView(
             rootView: PromptView(
                 queue: linkQueue,
-                dismiss: { [weak self] in self?.dismissPicker() }
+                dismiss: { [weak self] in self?.dismissPicker() },
+                fitHeight: { [weak self] height in
+                    // Resize after the current layout pass has finished.
+                    DispatchQueue.main.async {
+                        self?.selectorWindow?.fitHeight(height)
+                    }
+                }
             )
         )
         

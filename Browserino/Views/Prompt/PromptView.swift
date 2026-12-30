@@ -120,12 +120,26 @@ struct PromptView: View {
     @ObservedObject var queue: LinkQueue
     /// Closes the picker.
     var dismiss: () -> Void
+    /// Called with the height that shows every row without scrolling.
+    var fitHeight: (CGFloat) -> Void
 
     @State private var opacityAnimation = 0.0
     @State private var selectedID: String?
     @State private var alwaysUseChoice = false
     @State private var variants: [String: [BrowserVariant]] = [:]
     @FocusState private var focused: Bool
+
+    @State private var pickerHeight: CGFloat = 0
+    @State private var listHeight: CGFloat = 0
+    @State private var rowsHeight: CGFloat = 0
+    @State private var queueRowsHeight: CGFloat = 0
+
+    private static let maximumQueueHeight: CGFloat = 110
+
+    /// The picker's height if its list were exactly as tall as its rows.
+    private var fittedHeight: CGFloat {
+        pickerHeight - listHeight + rowsHeight
+    }
 
     /// The links of the request shown in the header.
     var urls: [URL] {
@@ -524,8 +538,9 @@ struct PromptView: View {
                         .padding(.vertical, 2)
                     }
                 }
+                .onGeometryChange(for: CGFloat.self, of: \.size.height) { queueRowsHeight = $0 }
             }
-            .frame(maxHeight: 110)
+            .frame(height: min(queueRowsHeight, Self.maximumQueueHeight))
         }
         .padding(8)
         .background(Color.secondary.opacity(0.1))
@@ -572,7 +587,7 @@ struct PromptView: View {
             .disabled(ruleHost == nil)
             .toolTip("Adds a rule in Preferences › Rules. Only for one checked link; not saved for private windows or apps.")
 
-            HStack(spacing: 12) {
+            FlowLayout(spacing: 8) {
                 Text(queue.items.count > 1 ? "↵ open checked" : "↵ open")
                 Text("⇧↵ private")
                 Text("↑↓ move")
@@ -615,7 +630,9 @@ struct PromptView: View {
 
                         rows(second)
                     }
+                    .onGeometryChange(for: CGFloat.self, of: \.size.height) { rowsHeight = $0 }
                 }
+                .onGeometryChange(for: CGFloat.self, of: \.size.height) { listHeight = $0 }
                 .focusable()
                 .focusEffectDisabledCompat()
                 .focused($focused)
@@ -676,6 +693,8 @@ struct PromptView: View {
             maxWidth: .infinity,
             maxHeight: .infinity
         )
+        .onGeometryChange(for: CGFloat.self, of: \.size.height) { pickerHeight = $0 }
+        .onChange(of: fittedHeight) { fitHeight($0) }
         .background(BlurredView())
         .opacity(opacityAnimation)
         .edgesIgnoringSafeArea(.all)
@@ -683,5 +702,5 @@ struct PromptView: View {
 }
 
 #Preview {
-    PromptView(queue: LinkQueue(), dismiss: {})
+    PromptView(queue: LinkQueue(), dismiss: {}, fitHeight: { _ in })
 }
